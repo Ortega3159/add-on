@@ -70,7 +70,17 @@ jobs:
       - name: Commit and push prepared update
         if: steps.changes.outputs.changed == 'true'
         shell: bash
+        env:
+          TARGET_BRANCH: ${{ github.ref_name }}
         run: |
+          # The branch name is untrusted text: it reaches the shell only
+          # through the environment and is validated before use.
+          if ! git check-ref-format --branch "$TARGET_BRANCH" >/dev/null 2>&1 \
+            || [[ ! "$TARGET_BRANCH" =~ ^[A-Za-z0-9._/-]+$ ]]; then
+            echo "::error::unexpected branch name; not pushing"
+            exit 1
+          fi
+
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
@@ -78,4 +88,4 @@ jobs:
 
           git commit -m "⬆️ chore(wealthfolio): update upstream release"
 
-          git push origin "HEAD:${{ github.ref_name }}"
+          git push origin "HEAD:refs/heads/${TARGET_BRANCH}"

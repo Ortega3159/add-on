@@ -238,10 +238,19 @@ class UpdaterWorkflowContractTests(unittest.TestCase):
             'update upstream release"',
             self.text,
         )
+        # The untrusted branch name must reach the shell only through env.
+        self.assertIn(
+            "TARGET_BRANCH: ${{ github.ref_name }}",
+            self.text,
+        )
         self.assertIn(
             'git push origin '
-            '"HEAD:${{ github.ref_name }}"',
+            '"HEAD:refs/heads/${TARGET_BRANCH}"',
             self.text,
+        )
+        self.assertEqual(
+            self.text.count("${{ github.ref_name }}"),
+            1,
         )
 
     def test_workflow_has_no_unneeded_privileged_capabilities(self):
