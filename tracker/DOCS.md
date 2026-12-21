@@ -64,7 +64,8 @@ and keep the other two:
 read -r -s 'PW?Password: '; echo
 ```
 
-The line printed by `argon2` is the hash, starting with `$argon2id$`. Paste it
+The last line printed is the hash, starting with `$argon2id$` (the line above it
+is empty). Paste it
 into `auth_password_hash` exactly, without quotes or spaces. If you already
 have the `argon2` command-line tool, `argon2 <salt> -id -e` with the password
 on standard input produces the same format; do not pass the password as an
@@ -107,8 +108,18 @@ a browser which *other* web origins may read responses from this server. What
 it is not: it is **not authentication**, **not a firewall** and not an
 access-control list for the network. Programs that are not browsers (`curl`,
 scripts, native clients such as AI tools) ignore it entirely and are
-controlled only by authentication. Use the origin(s) you actually type in the
-browser address bar, including the port. The wrapper requires the option to be set.
+controlled only by authentication.
+
+The Wealthfolio web interface served by this app is same-origin with the
+server, so its own address does **not** need to be listed (**tested** in a
+browser: the interface loads and same-origin requests succeed when only a
+different origin is configured). The option matters only for web pages served
+from *another* origin, and the wrapper requires it to be set regardless. A page
+from an origin that is not listed was blocked by the browser. Even for a listed
+origin, a cross-origin JSON `POST` such as the login request was blocked by the
+browser in the same test, because the server's reply to the browser's preflight
+check carries no allowed methods or headers. This is upstream behavior; do not
+rely on this option to make a separate web page work.
 
 ### `auth_token_ttl_minutes`
 
@@ -173,19 +184,20 @@ only switches on or off.
   a Wealthfolio personal access token sent as a bearer token. A web login
   session does not work: with MCP enabled, a request without a token, or with
   only a session cookie, gets `401`.
-- **Tokens are managed inside Wealthfolio**, not by the wrapper. The upstream
-  design documentation describes an **AI Agent Access** section in the
-  settings where a token is created (name, selectable scopes, optional
-  expiry) and shown once, and where it can be removed. The wrapper does not
-  change token scopes, auditing or any other upstream MCP behavior; those stay
-  as upstream defines them. Check the exact labels in your Wealthfolio
-  version.
+- **Tokens are managed inside Wealthfolio**, not by the wrapper. In
+  Wealthfolio's settings, open **AI agent access** (subtitle "MCP server and
+  agent tokens"). There you create a token (**Create token**: name, scopes and
+  an expiry from 7 days to no expiry), copy it once, because it is shown only at
+  creation, and remove it with **Remove** when it is no longer needed. This
+  wording comes from the upstream interface text; check it against your
+  Wealthfolio version. The page may tell you to set `WF_MCP_ENABLED` and restart
+  the server: in this app, use the `mcp_enabled` option instead. The wrapper does
+  not change token scopes, auditing or any other upstream MCP behavior.
 - **Disabling MCP does not revoke tokens.** It only stops the endpoint from
   answering. A token that has not been removed and has not expired works again
   when MCP is re-enabled (**tested**). To end a token's validity, remove it in
-  Wealthfolio. Upstream rejects removed, revoked or expired tokens, and a
-  token with an unparseable expiry; upstream says there is no token rotation,
-  so remove and recreate.
+  Wealthfolio; upstream rejects removed and expired tokens. There is no token
+  rotation: remove and recreate.
 - **Treat a token like a password.** Prefer encrypted transport when sending
   it (see [Network access](#network-access)).
 
@@ -210,8 +222,9 @@ across restarts and updates and includes in app backups:
 
 | Path | Content |
 |---|---|
-| `/data/wealthfolio/` | Wealthfolio data directory |
-| `/data/wealthfolio/wealthfolio.db` | The database |
+| `/data/wealthfolio/` | Wealthfolio data directory (upstream 3.14.0 layout; it may change between upstream versions) |
+| `/data/wealthfolio/profiles/<id>/app.db` | The database of a profile, with its `-wal` and `-shm` files while running |
+| `/data/wealthfolio/secrets.json` | Stored secrets, encrypted with the master key |
 | `/data/.wf_secret_key` | The master key |
 | `/data/options.json` | Your configuration, written by Home Assistant |
 
@@ -256,20 +269,30 @@ full, read-only or failing storage) and restart, or restore from a backup.
 
 ## Backup and recovery
 
-The app is configured with `backup: cold`: Home Assistant **stops** the app
-while it is backed up, so the database files are copied while Wealthfolio is not
-writing (**expected** from Home Assistant's definition of cold backups).
-Because the database and the master key are both under `/data`, a Home
-Assistant backup that includes this app contains both together. That pairing is
-what makes a restore usable.
+The app is configured with `backup: cold`. In a test on Home Assistant OS, a
+backup stopped the app, copied its data and started it again within a few
+seconds (small synthetic data; larger databases take longer, and the app is
+unavailable meanwhile). The Supervisor logs the stop as exit code `143` (see
+[Troubleshooting](#troubleshooting)) and the app may briefly show an error state.
 
-- **Include the app in your backups** (Home Assistant lets you choose which apps
-  a backup contains) and keep copies away from the device. Back up before every
-  update, especially a new upstream version.
+The database and the master key are both under `/data`, so a backup that
+includes this app contains both together. That pairing is what makes a restore
+usable. It also means **a backup is as sensitive as the app itself**: whoever can
+read an unencrypted backup has your data and the key to read it. Use Home
+Assistant's backup encryption and keep copies in a safe place away from the
+device (and keep the encryption key; without it the backup cannot be restored).
+
+- **Include the app in your backups** and back up before every update,
+  especially a new upstream version. A full Home Assistant backup also contains
+  the app's image and, for a local app, the local app folder.
+- **Restore through Home Assistant** (the Backups page of the system settings). Restoring
+  only this app brings back its data, key, options and (for a local app) its
+  image. Whether the app's *source folder* comes back depends on what you
+  select: it is a separate item (`addons/local`) that has to be included when the
+  app was removed from the device.
 - **A copy of only the database file is not enough** to recover encrypted
   data: it needs the matching key. Keep them together.
-- **Do not hand-edit** `/data` while the app is running. Prefer Home Assistant's
-  restore over manual file operations.
+- **Do not hand-edit** `/data` while the app is running.
 - After an unexpected stop or a failed update, read the app log first. Recovery
   starts with restoring a consistent backup, not with deleting anything.
 
@@ -280,7 +303,9 @@ What has and has not been verified:
 | Data, secret and key survive restarts and the `3.14.0-1` to `3.14.0-2` update | **Tested** (synthetic data; automated and on Home Assistant OS in a laboratory) |
 | Missing key with existing data: startup refuses, no replacement key is made; restoring the same key makes the data readable again | **Tested** (synthetic data, Home Assistant OS laboratory) |
 | Key flush failures keep the installed key and are retried at the next start | **Tested** (controlled fault injection, container level) |
-| A complete Home Assistant backup followed by a restore onto a clean installation | **Not tested** by this repository's validation; treat as expected from Home Assistant's documentation |
+| Full Home Assistant backup: app stopped, backed up, started again and working | **Tested** (Home Assistant OS laboratory, `amd64`, synthetic data) |
+| Restore of this app from that backup after its data was damaged, and again after it was uninstalled and its source folder removed: database, options (including `mcp_enabled`), master key, encrypted secret and an MCP token all came back and worked | **Tested** (same laboratory; restore of the app, not of the whole system) |
+| Restoring onto a different, freshly installed Home Assistant host; restoring Home Assistant Core and other apps; `aarch64` on Home Assistant OS; large databases | **Not tested** |
 | Downgrading to an older version | **Not tested**; restore a backup instead of downgrading |
 
 ## Updates and compatibility
@@ -336,8 +361,10 @@ Read the app log first (**Log** tab). Log lines from the wrapper start with
 
 **Exit status 143.** When Home Assistant stops the app (including for a cold
 backup), the app's main process typically ends with status `143`, which is
-`128 + SIGTERM`. The wrapper treats this as accepted, and the validation
-reports it informationally. It means the process ended on the stop signal. It
+`128 + SIGTERM`. The Supervisor logs a warning that the app "did not handle SIGTERM" and may
+show the app in an error state after a normal stop (**observed**); the app is
+stopped and starts again normally. The validation reports the status
+informationally. It means the process ended on the stop signal. It
 is **not** a statement that Wealthfolio shuts down gracefully, which this
 wrapper has not verified; a stop status has to be read together with the
 actual log and what you were doing. Protection of the database across an abrupt stop
