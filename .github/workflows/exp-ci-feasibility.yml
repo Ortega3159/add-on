@@ -1,0 +1,55 @@
+name: EXPERIMENT ci feasibility (no publication)
+on:
+  push:
+    branches: [exp/ci-feasibility-01]
+permissions:
+  contents: read
+concurrency:
+  group: exp-ci-feasibility
+  cancel-in-progress: false
+defaults:
+  run:
+    shell: bash
+jobs:
+  probe:
+    name: probe (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    steps:
+      - name: Checkout (full history, no persisted credentials)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Runner baseline
+        run: |
+          uname -srm; nproc; free -g | sed -n 2p; df -h / | tail -1
+          docker version --format 'docker {{.Server.Version}} {{.Server.Os}}/{{.Server.Arch}}'
+          docker info --format 'arch={{.Architecture}} security={{json .SecurityOptions}}'
+          echo "apparmor enabled: $(cat /sys/module/apparmor/parameters/enabled 2>&1)"; apparmor_parser --version | head -1
+          sudo dmesg >/dev/null 2>&1 && echo dmesg=readable || echo dmesg=NOT-readable
+          sudo journalctl -k --no-pager -n 1 2>&1 | head -1
+          sudo aa-status | head -3
+      - name: Smoke (candidate = this commit's tracker/)
+        if: ${{ !cancelled() }}
+        run: |
+          s=$(date +%s); bash exp-ci/smoke.sh tracker head; rc=$?; echo "SMOKE_SECONDS=$(( $(date +%s)-s )) rc=$rc"; exit $rc
+      - name: Migration (previous wrapper f26fa75 -> candidate)
+        if: ${{ !cancelled() }}
+        run: |
+          git cat-file -e f26fa75^{commit} 2>/dev/null || git fetch --no-tags origin f26fa75
+          rm -rf /tmp/prev && mkdir -p /tmp/prev && git archive f26fa75 tracker | tar -x -C /tmp/prev
+          grep -q 'version: "3.13.1-1"' /tmp/prev/tracker/config.yml || { echo "previous wrapper is not 3.13.1-1"; exit 20; }
+          s=$(date +%s); bash exp-ci/migrate.sh /tmp/prev/tracker tracker; rc=$?; echo "MIGRATE_SECONDS=$(( $(date +%s)-s )) rc=$rc"; exit $rc
+      - name: AppArmor (standalone runner; not HAOS Supervisor)
+        if: ${{ !cancelled() }}
+        run: |
+          s=$(date +%s); bash exp-ci/aa.sh tracker; rc=$?; echo "AA_SECONDS=$(( $(date +%s)-s )) rc=$rc"; exit $rc
+      - name: Negative controls (each must fail with its expected class)
+        if: ${{ !cancelled() }}
+        run: |
+          s=$(date +%s); bash exp-ci/negatives.sh tracker; rc=$?; echo "NEG_SECONDS=$(( $(date +%s)-s )) rc=$rc"; exit $rc
