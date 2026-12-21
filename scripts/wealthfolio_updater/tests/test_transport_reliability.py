@@ -21,6 +21,7 @@ from scripts.wealthfolio_updater.ghcr_http import (
 from scripts.wealthfolio_updater.github_http import (
     GITHUB_RELEASES_ENDPOINT,
     GITHUB_TOKEN_ENV,
+    MAX_GITHUB_TOKEN_CHARS,
     GitHubTransportError,
     fetch_github_release_page,
     read_github_token,
@@ -136,12 +137,99 @@ class TokenTests(unittest.TestCase):
         self.assertEqual(request.get_header("Authorization"), f"Bearer {TOKEN}")
 
     def test_invalid_token_is_rejected_without_echoing_it(self):
-        for bad in ("has space", "new\nline", "x" * 300, "quote\"d"):
+        for bad in ("has space", "new\nline", "x" * 9000, "tab\there"):
             with self.subTest(bad=bad[:12]):
                 with self.assertRaises(GitHubTransportError) as ctx:
                     read_github_token({GITHUB_TOKEN_ENV: bad})
                 self.assertNotIn(bad.strip()[:8] or "?", "")
                 self.assertNotIn(bad, str(ctx.exception))
+
+    # --- GitHub installation tokens are opaque credentials (IMPL-4-FIX-01) ---
+    # All values below are synthetic. The stateless format is ~520 characters
+    # and JWT-like; nothing here decodes or interprets a token.
+    LEGACY = "ghs_" + "A1b2C3d4" * 4 + "Z9"
+    STATELESS = "ghs_" + "eyJhbGciOiJSUzI1NiJ9" + "." + "Q" * 440 + "." + "r-s_t" * 10
+
+    def test_opaque_tokens_of_any_realistic_format_and_length_are_accepted(self):
+        samples = {
+            "legacy": self.LEGACY,
+            "stateless": self.STATELESS,
+            "no prefix": "A" * 40,
+            "unknown prefix": "xyz_" + "b" * 60,
+            "base64 padding and slashes": "ab+/cd==" * 8,
+            "256": "a" * 256,
+            "~520": "a" * 520,
+            "1024": "a" * 1024,
+            "max": "a" * MAX_GITHUB_TOKEN_CHARS,
+        }
+        self.assertGreater(len(self.STATELESS), 500)
+        for label, token in samples.items():
+            with self.subTest(label, length=len(token)):
+                self.assertEqual(read_github_token({GITHUB_TOKEN_ENV: token}), token)
+
+    def test_long_tokens_are_sent_unmodified_to_the_github_api_only(self):
+        for token in (self.LEGACY, self.STATELESS, "a" * 700):
+            with self.subTest(length=len(token)):
+                opener = Script(Page())
+                fetch(opener, None, token=read_github_token({GITHUB_TOKEN_ENV: token}))
+                request = opener.calls[0][0]
+                self.assertTrue(request.full_url.startswith("https://api.github.com/"))
+                self.assertEqual(request.get_header("Authorization"), f"Bearer {token}")
+                self.assertEqual(len(request.header_items()), 4)
+
+    def test_tokens_unsafe_in_an_http_header_are_rejected_without_echo(self):
+        base = "a" * 40
+        bad_values = {
+            "space": base + " " + base,
+            "leading space": " " + base,
+            "trailing space": base + " ",
+            "tab": base + "\t" + base,
+            "newline": base + "\n",
+            "carriage return": base + "\r",
+            "CRLF injection": base + "\r\nX-Injected: 1",
+            "LF injection": base + "\nX-Injected: 1",
+            "NUL": base + "\x00",
+            "DEL": base + "\x7f",
+            "control": base + "\x1b[0m",
+            "unicode": base + "\u00e9",
+            "unicode separator": base + "\u2028",
+            "too long": "a" * (MAX_GITHUB_TOKEN_CHARS + 1),
+        }
+        for label, bad in bad_values.items():
+            with self.subTest(label):
+                with self.assertRaises(GitHubTransportError) as ctx:
+                    read_github_token({GITHUB_TOKEN_ENV: bad})
+                self.assertNotIn(base, str(ctx.exception))
+                self.assertNotIn("X-Injected", str(ctx.exception))
+
+    def test_request_builder_refuses_unsafe_token_even_if_called_directly(self):
+        for bad in ("a b", "a\r\nX: 1", "a\x00", "\u00e9"):
+            with self.subTest(bad=repr(bad)):
+                with self.assertRaises(ValueError) as ctx:
+                    github_http._build_request("https://api.github.com/x", bad)
+
+    def test_rejected_long_token_is_an_auth_failure_without_anonymous_fallback(self):
+        token = self.STATELESS
+        opener = Script(http_error(401, {}))
+        p, _, _ = policy()
+        with self.assertRaises(GitHubTransportError) as ctx:
+            fetch(opener, p, token=token)
+        self.assertEqual(ctx.exception.kind, FailureKind.AUTH)
+        self.assertNotIn(token, str(ctx.exception))
+        self.assertEqual(len(opener.calls), 1)  # no retry, no anonymous second request
+        self.assertTrue(opener.calls[0][0].has_header("Authorization"))
+
+    def test_explicit_anonymous_mode_is_unchanged(self):
+        # AUTH_MODE=none removes the variable before reading (candidate_cli);
+        # an absent or empty variable is anonymous, and sends no credential.
+        for environ in ({}, {GITHUB_TOKEN_ENV: ""}):
+            self.assertIsNone(read_github_token(environ))
+
+    def test_redirects_with_a_long_token_are_still_refused(self):
+        handler = github_http._RejectRedirects()
+        req = github_http._build_request("https://api.github.com/x", self.STATELESS)
+        with self.assertRaises(HTTPError):
+            handler.redirect_request(req, None, 302, "Found", {}, "https://evil.example/")
 
     def test_token_cannot_be_attached_to_another_destination(self):
         for url in (
