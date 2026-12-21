@@ -78,6 +78,12 @@ for _ in 1 2 3 4 5 6 7 8 9 10; do
   [ -n "$REC" ] && break
   sleep 1
 done
+if [ -z "$REC" ]; then
+  # Diagnostics only (no effect on the verdict): what the audit sources can see.
+  echo "  L6 diagnostics: baseline records=$(wc -l < "$CI_TMP/audit.start") current records=$(audit_records | wc -l)"
+  echo "  L6 diagnostics: raw kernel lines mentioning the target (any profile), last 3:"
+  { sudo -n dmesg --color=never 2>/dev/null; sudo -n journalctl -k --no-pager 2>/dev/null; } | grep -F "aa-negctl-$CI_RUN" | tail -3 | cut -c1-300 | sed 's/^/      /'
+fi
 [ -n "$REC" ] || finish 20 "L6: the write was refused but no audit record for it was observed (dmesg=$SRC_DMESG journal=$SRC_JOURNAL); denials cannot be observed, so 'no denials' would be meaningless"
 REC_PROFILE=$(printf '%s' "$REC" | grep -o 'profile="[^"]*"' | head -1)
 REC_COMM=$(printf '%s' "$REC" | grep -o 'comm="[^"]*"' | head -1)

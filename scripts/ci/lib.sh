@@ -330,8 +330,15 @@ audit_records() {
     | awk '{ if (match($0,/audit\([0-9.]+:[0-9]+\)/)) id=substr($0,RSTART,RLENGTH); else id="noid:" $0;
              if (!(id in s)) { s[id]=1; print id "|" $0 } }'
 }
-# Records not present in BASELINE-FILE (compared by event id).
-new_records() { audit_records | awk -F'|' 'NR==FNR{seen[$1]=1;next} !($1 in seen)' "$1" -; }
+# Records not present in BASELINE-FILE (compared by event id). The baseline is
+# loaded explicitly in BEGIN: the usual NR==FNR two-file idiom treats the second
+# input as the first when the baseline is empty, which hides every new event.
+new_records() {
+  [ -f "$1" ] || { echo "new_records: baseline '$1' is not a file" >&2; return 1; }
+  audit_records | awk -F'|' -v base="$1" '
+    BEGIN { while ((getline line < base) > 0) { split(line, f, "|"); seen[f[1]] = 1 } close(base) }
+    !($1 in seen)'
+}
 describe_records() { # FILE : "count profile op name"
   sed -E 's/^[^|]*\|//' "$1" | sed -E 's/.*(operation="[^"]*").*(profile="[^"]*").*(name="[^"]*").*/\2 \1 \3/' | sort | uniq -c | sed 's/^/      /'
 }

@@ -65,22 +65,40 @@ case "$1" in
 esac
 STUB
 chmod +x "$CI_TMP/stub/sudo"
-REC='apparmor="DENIED" operation="open" class="file" profile="wealthfolio//wealthfolio-server" name="/sys/devices/system/cpu/cpu0/cache/index0/type" pid=7 comm="wealthfolio-ser"'
-OTHER='apparmor="DENIED" operation="open" class="file" profile="docker-default" name="/x" pid=8 comm="sh"'
-{ echo "[ 10.1] audit: type=1400 audit(1766300000.100:101): $REC"; echo "[ 10.2] audit: type=1400 audit(1766300001.200:102): $OTHER"; } > "$CI_TMP/dmesg.before"
-: > "$CI_TMP/journal.before"
-# after: the old event again (dmesg AND journal), an identical-text event with a NEW serial, and another profile's event
-{ cat "$CI_TMP/dmesg.before"; echo "[ 20.1] audit: type=1400 audit(1766300009.900:150): $REC"; } > "$CI_TMP/dmesg.after"
-{ echo "Dec 21 00:00:00 h kernel: audit: type=1400 audit(1766300000.100:101): $REC"; echo "Dec 21 00:00:09 h kernel: audit: type=1400 audit(1766300009.900:150): $REC"; } > "$CI_TMP/journal.after"
-audit_case() { # NAME EXPECTED-NEW-COUNT
+rec() { # SERIAL PROFILE NAME
+  printf 'apparmor="DENIED" operation="open" class="file" profile="%s" name="%s" pid=7 comm="x"' "$2" "$3"; }
+dm() { printf '[ 1.0] audit: type=1400 audit(1766300000.1:%s): %s\n' "$1" "$(rec "$@")"; }
+jn() { printf 'Dec 21 00:00:00 h kernel: audit: type=1400 audit(1766300000.1:%s): %s\n' "$1" "$(rec "$@")"; }
+: > "$CI_TMP/none"
+dm 101 wealthfolio /sys/old > "$CI_TMP/d.base"
+{ dm 101 wealthfolio /sys/old; dm 150 wealthfolio /sys/old; } > "$CI_TMP/d.newserial"
+dm 201 wealthfolio /root/neg > "$CI_TMP/d.one"
+{ dm 201 wealthfolio /root/neg; dm 202 wealthfolio//wealthfolio-server /sys/a; dm 203 wealthfolio /sys/b; } > "$CI_TMP/d.three"
+dm 301 wealthfolio /root/neg > "$CI_TMP/d.dup"; jn 301 wealthfolio /root/neg > "$CI_TMP/j.dup"
+dm 401 docker-default /x > "$CI_TMP/d.other"
+{ dm 101 wealthfolio /sys/old; dm 150 wealthfolio /sys/old; } > "$CI_TMP/d.mixed"; jn 150 wealthfolio /sys/old > "$CI_TMP/j.mixed"
+audit_case() { # NAME EXPECTED BASE-DMESG BASE-JOURNAL NOW-DMESG NOW-JOURNAL   (files under $CI_TMP)
   local n
-  n=$(PATH="$CI_TMP/stub:$PATH" AUDIT_PROFILE=wealthfolio STUB_DMESG="$CI_TMP/dmesg.before" STUB_JOURNAL="$CI_TMP/journal.before" bash -c ". '$HERE/lib.sh'; audit_records" > "$CI_TMP/audit.base"; \
-    PATH="$CI_TMP/stub:$PATH" AUDIT_PROFILE=wealthfolio STUB_DMESG="$CI_TMP/dmesg.$3" STUB_JOURNAL="$CI_TMP/journal.$3" bash -c ". '$HERE/lib.sh'; new_records '$CI_TMP/audit.base'" | wc -l)
+  PATH="$CI_TMP/stub:$PATH" AUDIT_PROFILE=wealthfolio STUB_DMESG="$CI_TMP/$3" STUB_JOURNAL="$CI_TMP/$4" \
+    bash -c ". '$HERE/lib.sh'; audit_records" > "$CI_TMP/audit.base"
+  n=$(PATH="$CI_TMP/stub:$PATH" AUDIT_PROFILE=wealthfolio STUB_DMESG="$CI_TMP/$5" STUB_JOURNAL="$CI_TMP/$6" \
+    bash -c ". '$HERE/lib.sh'; new_records '$CI_TMP/audit.base'" | wc -l)
   printf '  audit[%s]: expected=%s got=%s\n' "$1" "$2" "$n"
   [ "$n" = "$2" ] || BAD=1
 }
-audit_case unchanged-log-has-no-new-records 0 before
-audit_case identical-text-new-serial-is-new  1 after
+audit_case empty-baseline-no-new              0 none   none d.other none
+audit_case empty-baseline-one-new             1 none   none d.one   none
+audit_case empty-baseline-three-new           3 none   none d.three none
+audit_case empty-baseline-dmesg+journal-dedup 1 none   none d.dup   j.dup
+audit_case nonempty-baseline-unchanged        0 d.base none d.base  none
+audit_case nonempty-baseline-new-serial       1 d.base none d.newserial none
+audit_case nonempty-baseline-new-in-journal   1 d.base none d.base  j.mixed
+audit_case unrelated-profile-only             0 none   none d.other none
+# an unreadable baseline must be an error, never "everything is new" or "nothing is new"
+if PATH="$CI_TMP/stub:$PATH" AUDIT_PROFILE=wealthfolio STUB_DMESG="$CI_TMP/d.one" STUB_JOURNAL="$CI_TMP/none" \
+     bash -c ". '$HERE/lib.sh'; new_records '$CI_TMP/missing-baseline'" >/dev/null 2>&1; then
+  echo "  audit[missing-baseline-is-an-error]: expected=error got=success"; BAD=1
+else echo "  audit[missing-baseline-is-an-error]: expected=error got=error"; fi
 
 lap "classification cases complete"
 [ "$BAD" = 0 ] || finish 20 "at least one failure class was not assigned as expected"
