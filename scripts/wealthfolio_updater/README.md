@@ -82,6 +82,35 @@ classification and one bounded retry policy (`transport.py`).
   request only (host-checked, redirects are refused). GHCR has no credential
   parameter. The production workflow does not set it yet.
 
+## Validated candidate pipeline (IMPL-4)
+
+`.github/workflows/wealthfolio-updater-audit.yml` runs **plan -> validate ->
+publish** (`candidate.py`, `candidate_cli.py`):
+
+* **plan** (read-only): offline tests, discovery, candidate files written to
+  an artifact directory *outside* the repository. Outcomes: `noop`,
+  `candidate`, `deferred` (rate-limit wait over budget), `stale`; any failure
+  or inconclusive discovery fails the job and publishes nothing.
+* **validate** (read-only, native amd64 and arm64): re-verifies the artifact
+  against the trusted plan outputs, regenerates the two files from the base
+  commit, then runs `scripts/ci/validate.sh --require-version-bump`.
+* **publish** (the only job with `contents: write`): checks the real
+  dependency results again, regenerates the files byte for byte, re-reads the
+  target ref, then commits the two files and pushes **without force**.
+  `published` is the only outcome that means an update reached the target.
+* Allowed targets: `main` (the only target of the schedule) and
+  `rehearsal/validated-updates` (manual dispatch only).
+
+`validate` and `publish` check out `github.sha` and require the plan's base
+SHA, target ref and run id to equal `github.sha`, `github.ref_name` and
+`github.run_id`; a rehearsal invocation can never publish to `main`. A
+concurrent change of the target is a *stale* outcome, never forced. Limit: an
+administrator deleting or rewriting the target branch in the instant between
+the final check and the push is outside the contract (no locks are added).
+
+Source-level identity is guaranteed; the image Home Assistant builds on the
+device may still differ (OS packages installed at build time).
+
 Not implemented yet:
 
 - Docker image builds;
