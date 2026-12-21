@@ -86,11 +86,12 @@ ci_cleanup() {
 # shellcheck disable=SC2034  # option globals are consumed by the scripts that source this file
 ci_parse() {
   CAND=""; ORIGIN=""; CAND_ID=""; ORIGIN_ID=""; CAND_SHA=""; ORIGIN_SHA=""
-  ARCH=native; REQUIRE_BUMP=0; RESULT_FILE=""; SELFTEST=0; CI_OPTIONS=()
+  ARCH=native; REQUIRE_BUMP=0; RESULT_FILE=""; SELFTEST=0; REGRESSION=0; CI_OPTIONS=()
   while [ $# -gt 0 ]; do
     case "$1" in
       --require-version-bump) REQUIRE_BUMP=1; shift; continue ;;
       --self-test) SELFTEST=1; shift; continue ;;
+      --regression) REGRESSION=1; shift; continue ;;
     esac
     [ $# -ge 2 ] || finish 20 "missing value for $1"
     case "$1" in

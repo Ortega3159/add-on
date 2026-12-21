@@ -28,7 +28,8 @@ mkfault persist config.yml 's#^\(  WF_DB_PATH: \).*#\1"/tmp/wealthfolio.db"#'
 mkfault noauth  config.yml 's#\(WF_AUTH_REQUIRED: \).*#\1"false"#'
 sed -i 's#^export WF_AUTH_PASSWORD_HASH=.*#unset WF_AUTH_PASSWORD_HASH#' "$CI_TMP/noauth/run.sh"
 cmp -s "$CAND/run.sh" "$CI_TMP/noauth/run.sh" && finish 20 "fault 'noauth' did not alter run.sh"
-mkfault mcpon   config.yml 's#\(WF_MCP_ENABLED: \).*#\1"true"#'
+# MCP is now decided only by run.sh (no static WF_MCP_ENABLED in config.yml): force it on there.
+mkfault mcpon   run.sh 's#^export WF_MCP_ENABLED=.*#export WF_MCP_ENABLED="true"#'
 mkfault migpath config.yml 's#/data/wealthfolio/wealthfolio.db#/data/other/wealthfolio.db#'
 
 BAD=0

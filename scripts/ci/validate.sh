@@ -3,13 +3,14 @@
 #   validate.sh --candidate DIR --origin DIR [--arch native|amd64|arm64]
 #               [--candidate-id ID] [--candidate-sha SHA]
 #               [--origin-id ID] [--origin-sha SHA]
-#               [--require-version-bump] [--self-test] [--result-file FILE]
+#               [--require-version-bump] [--self-test] [--regression] [--result-file FILE]
 #
-# Runs, in order and WITHOUT short-circuiting: static, smoke, migrate, apparmor.
+# Runs, in order and WITHOUT short-circuiting: static, smoke, migrate, apparmor
+# (plus mcpcfg and keydur with --regression, for changes to the wrapper itself).
 # Every check always reports; a check that is unsupported or inconclusive is
 # never counted as a pass. With --self-test the harness negative controls and
-# classification cases run after the candidate checks; their outcome is reported
-# separately and does not change the candidate verdict.
+# classification cases run after the candidate checks and are reported separately;
+# if they fail the overall verdict is HARNESS (20) unless the candidate failed (10).
 #
 # Exit status = class of the highest-precedence failing check:
 #   10 candidate > 20 harness/inconclusive > 40 unsupported > 31 upstream artifact
@@ -55,6 +56,11 @@ run_check static  static.sh  "${COMMON[@]}"
 run_check smoke   smoke.sh   "${COMMON[@]}"
 run_check migrate migrate.sh "${COMMON[@]}" "${ORIG[@]}"
 run_check apparmor apparmor.sh "${COMMON[@]}"
+# Wrapper-change regression (opt-in; not part of the per-update validation).
+if [ "$REGRESSION" = 1 ]; then
+  run_check mcpcfg mcpcfg.sh "${COMMON[@]}"
+  run_check keydur keydur.sh "${COMMON[@]}"
+fi
 
 # --- verdict ------------------------------------------------------------------
 VERDICT=0
@@ -71,6 +77,10 @@ if [ "$SELFTEST" = 1 ]; then
   bash "$HERE/classify-test.sh" "${COMMON[@]}" 2>&1 | tee "$CI_TMP/classify.log"; C_RC=${PIPESTATUS[0]}
   SELF_RC=$(( N_RC != 0 || C_RC != 0 ? 20 : 0 ))
   SELF_SECS=$((SECONDS - s))
+  # A failing or inconclusive self-test means the harness itself cannot be trusted: the overall
+  # result is HARNESS (20) unless the candidate already failed outright (10, which outranks it).
+  # It never turns a candidate failure into anything else, and a pass never changes the verdict.
+  if [ "$SELF_RC" != 0 ] && [ "$VERDICT" != 10 ]; then VERDICT=20; fi
 fi
 
 echo; echo "== summary (candidate ${CAND_SHA:-n/a}, origin ${ORIGIN_SHA:-n/a}, $(uname -m))"
@@ -78,7 +88,7 @@ printf '  %-10s %-6s %-18s %5s  %s\n' CHECK CODE CLASS SECS REASON
 for i in "${!NAMES[@]}"; do
   printf '  %-10s %-6s %-18s %5s  %s\n' "${NAMES[$i]}" "${CODES[$i]}" "$(class_name "${CODES[$i]}")" "${SECS[$i]}" "${REASONS[$i]}"
 done
-[ -n "$SELF_RC" ] && printf '  %-10s %-6s %-18s %5s  %s\n' self-test "$SELF_RC" "$(class_name "$SELF_RC")" "$SELF_SECS" "harness negative controls and classification cases (not part of the candidate verdict)"
+[ -n "$SELF_RC" ] && printf '  %-10s %-6s %-18s %5s  %s\n' self-test "$SELF_RC" "$(class_name "$SELF_RC")" "$SELF_SECS" "harness negative controls and classification cases (a failure makes the overall verdict HARNESS)"
 echo "  verdict: $(class_name "$VERDICT") ($VERDICT)"
 
 if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
@@ -86,7 +96,7 @@ if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
     echo "### Wrapper validation (${ARCH}, $(uname -m))"
     echo "| Check | Code | Class | Seconds | Reason |"; echo "|---|---|---|---|---|"
     for i in "${!NAMES[@]}"; do echo "| ${NAMES[$i]} | ${CODES[$i]} | $(class_name "${CODES[$i]}") | ${SECS[$i]} | ${REASONS[$i]} |"; done
-    [ -n "$SELF_RC" ] && echo "| self-test | $SELF_RC | $(class_name "$SELF_RC") | $SELF_SECS | not part of the candidate verdict |"
+    [ -n "$SELF_RC" ] && echo "| self-test | $SELF_RC | $(class_name "$SELF_RC") | $SELF_SECS | a failure makes the overall verdict HARNESS |"
     echo; echo "**Verdict: $(class_name "$VERDICT") ($VERDICT)**"
     echo; echo "candidate sha: \`${CAND_SHA:-n/a}\` · origin sha: \`${ORIGIN_SHA:-n/a}\`"
   } >> "$GITHUB_STEP_SUMMARY"

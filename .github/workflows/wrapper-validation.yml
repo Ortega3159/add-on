@@ -126,7 +126,7 @@ jobs:
           echo "origin:    $ORIGIN_SHA"
           echo "merge-base of candidate and origin: $(git merge-base "$candidate_sha" "$ORIGIN_SHA" || echo none)"
 
-      - name: Validate candidate and run harness self-test
+      - name: Validate candidate (with wrapper regression) and run harness self-test
         env:
           CANDIDATE_SHA: ${{ steps.ids.outputs.candidate_sha }}
           ORIGIN_SHA: ${{ needs.origin.outputs.sha }}
@@ -137,5 +137,6 @@ jobs:
             --candidate-id "$GITHUB_REF_NAME" --candidate-sha "$CANDIDATE_SHA" \
             --origin-id main --origin-sha "$ORIGIN_SHA" \
             --arch native \
+            --regression \
             --self-test \
             --result-file "$RUNNER_TEMP/validation-result.json"

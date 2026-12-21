@@ -8,6 +8,7 @@ bare repository: no network, no real remote and no credentials are involved.
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -59,7 +60,12 @@ def older_tracker_files() -> dict[str, bytes]:
     dockerfile = dockerfile.replace("3.14.0", "3.13.1").replace(
         live_digest, OLD_DIGEST
     )
-    config = config.replace("3.14.0-1", "3.13.1-1")
+    # Independent of the live wrapper revision (3.14.0-1, -2, ...): only the
+    # version line is rewound, so wrapper-only changes never break the fixture.
+    config, replaced = re.subn(
+        r'(?m)^version: "3\.14\.0-[0-9]+"$', 'version: "3.13.1-1"', config
+    )
+    assert replaced == 1, "tracker/config.yml no longer has a 3.14.0 version line"
     return {
         "tracker/Dockerfile": dockerfile.encode(),
         "tracker/config.yml": config.encode(),
