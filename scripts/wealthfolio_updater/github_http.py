@@ -37,7 +37,22 @@ MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 # unauthenticated operation (the default, and what local runs use).
 GITHUB_TOKEN_ENV = "WEALTHFOLIO_UPDATER_GITHUB_TOKEN"
 _GITHUB_API_HOST = "api.github.com"
-_TOKEN_RE = re.compile(r"[A-Za-z0-9_.\-]{1,255}")
+
+# A GitHub token is an OPAQUE credential: its prefix, alphabet, structure and
+# length are not part of any contract (installation tokens went from ~40 to
+# ~520 characters, and may change again). Nothing here decodes or interprets
+# one. The only checks protect the HTTP header it is placed into: visible
+# ASCII only (no whitespace, no control characters, no CR/LF, nothing that
+# could split or inject a header) and a generous sanity bound.
+MAX_GITHUB_TOKEN_CHARS = 8192
+_HEADER_SAFE_TOKEN_RE = re.compile(r"[\x21-\x7e]+")
+
+
+def _is_header_safe(token: str) -> bool:
+    return (
+        0 < len(token) <= MAX_GITHUB_TOKEN_CHARS
+        and _HEADER_SAFE_TOKEN_RE.fullmatch(token) is not None
+    )
 
 _USER_AGENT = "wealthfolio-home-assistant-updater"
 
@@ -51,10 +66,11 @@ def read_github_token(environ: Mapping[str, str]) -> str | None:
     value = environ.get(GITHUB_TOKEN_ENV)
     if value is None or value == "":
         return None
-    if _TOKEN_RE.fullmatch(value) is None:
+    if not _is_header_safe(value):
         raise GitHubTransportError(
-            f"{GITHUB_TOKEN_ENV} is set but is not a plausible "
-            "token (unexpected characters or length); value not shown"
+            f"{GITHUB_TOKEN_ENV} is set but cannot be used as an HTTP "
+            "header value (whitespace, control or non-ASCII characters, or "
+            "excessive length); value not shown"
         )
     return value
 
@@ -105,6 +121,9 @@ def _build_request(url: str, token: str | None) -> Request:
                 "the GitHub token may only be sent to https://"
                 f"{_GITHUB_API_HOST}"
             )
+        if not _is_header_safe(token):
+            # Defence in depth for callers that bypass read_github_token.
+            raise ValueError("the GitHub token is not safe for an HTTP header")
         headers["Authorization"] = f"Bearer {token}"
 
     return Request(url, method="GET", headers=headers)
