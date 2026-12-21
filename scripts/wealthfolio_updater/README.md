@@ -1,630 +1,340 @@
 # Wealthfolio updater
 
-This directory contains the control-plane logic for the automated
-Wealthfolio update pipeline used by this Home Assistant App repository.
+Maintainer documentation for the automation that keeps this repository's
+Wealthfolio wrapper (`tracker/`) current with upstream releases. User
+documentation is in [`tracker/DOCS.md`](../../tracker/DOCS.md); the checks
+that validate a candidate are in [`scripts/ci/README.md`](../ci/README.md).
 
-The updater is intentionally conservative. Its job is to decide which
-upstream version is eligible for testing and, later, publication. It does
-not install updates into Home Assistant automatically.
+## What it does and does not do
 
-## Current scope
+- Looks for the newest **stable** upstream Wealthfolio release.
+- Builds an exact candidate: the two files that carry the upstream version.
+- Validates the candidate on native `amd64` and `arm64` runners.
+- Commits exactly those two files to the target branch, **only** if every
+  check passed and the branch has not moved.
+- Never installs anything into Home Assistant, never publishes a container
+  image or package (Home Assistant builds locally from `tracker/`), never
+  opens issues, and keeps no state between runs. It does not edit
+  `tracker/CHANGELOG.md`.
 
-The implementation in this directory currently covers the policy,
-repository-integrity, read-only upstream-discovery and audit-only
-orchestration layers.
-
-Implemented:
-
-- strict upstream semantic-version parsing;
-- strict Home Assistant wrapper-version parsing;
-- conservative release selection;
-- patch / minor / major update policy;
-- exact manual approval semantics for review-required updates;
-- prebuilt-image bootstrap planning;
-- repository-state validation;
-- strict updater-state JSON validation;
-- byte-exact repository edits with CRLF preservation;
-- stale Git base detection;
-- strict GitHub stable-release parsing;
-- guarded GitHub release pagination;
-- guarded read-only GitHub HTTP transport;
-- strict GHCR Bearer-challenge validation;
-- anonymous pull-only GHCR token acquisition;
-- guarded GHCR manifest transport;
-- raw OCI-index digest verification;
-- strict multi-platform OCI-index inspection;
-- exact `linux/amd64` and `linux/arm64` runtime-platform validation;
-- fail-closed handling of OCI attestation descriptors;
-- audit composition that keeps latest stable release, normal candidate,
-  effective plan and inspected OCI target distinct;
-- exact checkout-SHA and clean-worktree validation before repository or
-  network audit work;
-- deterministic machine-readable JSON and human-readable Markdown audit
-  reports;
-- a thin audit-only CLI with explicit technical-failure semantics;
-- audit-only GitHub Actions orchestration with least-privilege permissions
-  and immutable action pins;
-- offline unit tests for all implemented behavior.
-
-The read-only network path has also been smoke-tested against the real
-upstream GitHub and GHCR endpoints. Those live checks are separate from
-the offline unit-test suite.
-
-## Transport reliability (IMPL-3)
-
-GitHub release discovery and GHCR manifest fetching share one failure
-classification and one bounded retry policy (`transport.py`).
-
-| Kind | Meaning | Retried | Exit |
-|---|---|---|---|
-| `transient` | network/timeout, HTTP 408/500/502/503/504 | yes, 2 s then 5 s | 30 |
-| `missing` | HTTP 404/410 | no | 31 |
-| `auth` | HTTP 401 (no unauthenticated fallback) | no | 32 |
-| `rate_limited` | 429, or 403 with `Retry-After`, `x-ratelimit-remaining: 0` or a rate-limit message | only if the announced wait fits the budget | 33 |
-| `invalid_response` | redirect, unexpected status/size/content, other 4xx | no | 34 |
-| `forbidden_ambiguous` | 403 without any rate-limit evidence | no | 35 |
-| (unclassified) | audit, OCI, repository or internal errors | no | 1 |
-
-* At most **3 attempts per operation**. Waiting is limited by **one 60 s
-  budget per updater run**, shared by every request, so a 100-page listing
-  cannot accumulate more than 60 s of sleeping.
-* `Retry-After` wins over `x-ratelimit-reset`. A wait that does not fit the
-  remaining budget, or a rate limit that announces none, is **deferred**:
-  the run fails at once and the next scheduled run is the retry. Nothing is
-  persisted between runs.
-* A failed run never produces a plan or an update. On failure the CLIs print
-  the classified message plus `UPDATER_RESULT kind=<kind> exit=<code>
-  deferred=<yes|no>` on stderr.
-* Diagnostics list status, destination (host and path only), `Retry-After`,
-  `x-ratelimit-*`, the request id, attempt number and outcome. Request
-  headers, tokens, query strings and response bodies are never logged.
-* Optional `WEALTHFOLIO_UPDATER_GITHUB_TOKEN` authenticates the GitHub API
-  request only (host-checked, redirects are refused). GHCR has no credential
-  parameter. The production workflow does not set it yet.
-
-## Validated candidate pipeline (IMPL-4)
-
-`.github/workflows/wealthfolio-updater-audit.yml` runs **plan -> validate ->
-publish** (`candidate.py`, `candidate_cli.py`):
-
-* **plan** (read-only): offline tests, discovery, candidate files written to
-  an artifact directory *outside* the repository. Outcomes: `noop`,
-  `candidate`, `deferred` (rate-limit wait over budget), `stale`; any failure
-  or inconclusive discovery fails the job and publishes nothing.
-* **validate** (read-only, native amd64 and arm64): re-verifies the artifact
-  against the trusted plan outputs, regenerates the two files from the base
-  commit, then runs `scripts/ci/validate.sh --require-version-bump`.
-* **publish** (the only job with `contents: write`): checks the real
-  dependency results again, regenerates the files byte for byte, re-reads the
-  target ref, then commits the two files and pushes **without force**.
-  `published` is the only outcome that means an update reached the target.
-* Allowed targets: `main` (the only target of the schedule) and
-  `rehearsal/validated-updates` (manual dispatch only).
-
-`validate` and `publish` check out `github.sha` and require the plan's base
-SHA, target ref and run id to equal `github.sha`, `github.ref_name` and
-`github.run_id`; a rehearsal invocation can never publish to `main`. A
-concurrent change of the target is a *stale* outcome, never forced. Limit: an
-administrator deleting or rewriting the target branch in the instant between
-the final check and the push is outside the contract (no locks are added).
-
-Source-level identity is guaranteed; the image Home Assistant builds on the
-device may still differ (OS packages installed at build time).
-
-Not implemented yet:
-
-- Docker image builds;
-- runtime compatibility tests;
-- AppArmor compatibility tests;
-- persistence and OLD -> NEW migration tests;
-- exact image-artifact promotion;
-- GHCR publication;
-- repository publication;
-- scheduled execution;
-- issue/report deduplication.
-
-Those capabilities are added in later work units and must not be assumed
-to exist merely because their policy is described here.
-
-## Architecture
-
-The package is split by responsibility:
+## Pipeline
 
 ```text
-wealthfolio_updater/
-├── models.py
-│   Domain types, enums, semantic versions and wrapper versions.
-│
-├── repository.py
-│   Repository-state validation, updater-state parsing and byte-exact
-│   file-editing primitives.
-│
-├── policy.py
-│   Release classification, candidate selection, prebuilt bootstrap and
-│   update-plan construction.
-│
-├── git_guard.py
-│   Full-SHA validation and stale-base detection.
-│
-├── discovery.py
-│   Strict GitHub release parsing and pagination.
-│
-├── github_http.py
-│   Guarded read-only transport for the fixed upstream GitHub releases
-│   endpoint.
-│
-├── oci.py
-│   Raw OCI-index digest verification, platform validation and
-│   attestation-descriptor inspection.
-│
-├── ghcr_http.py
-│   Guarded anonymous pull-only GHCR challenge, token and manifest
-│   transport.
-│
-├── audit.py
-│   Pure audit composition: repository state, release selection, effective
-│   plan and exact OCI target.
-│
-├── audit_execution.py
-│   Checkout identity, clean-worktree and fixed-path repository guards,
-│   followed by GitHub/GHCR audit execution.
-│
-├── audit_report.py
-│   Explicit schema-1 JSON serialization and human-readable Markdown
-│   rendering from one validated AuditResult.
-│
-├── audit_cli.py
-│   Thin command-line boundary joining execution and reporting without
-│   adding update or publication behavior.
-│
-├── updater.py
-│   Stable public facade re-exporting the supported package API.
-│
-└── tests/
-    Offline unit and workflow-contract tests for the implemented updater
-    layers.
+plan (read-only)  ->  validate (read-only, amd64 + arm64)  ->  publish (write)  ->  report
 ```
 
-Network transport remains separated from repository parsing and policy
-logic. The transport modules use fixed upstream destinations and
-fail-closed validation rather than following arbitrary discovery or
-authentication destinations supplied by remote responses.
+Workflow: [`.github/workflows/wealthfolio-updater-audit.yml`](../../.github/workflows/wealthfolio-updater-audit.yml)
+(the file name is historical). Code: `candidate.py` (identity, artifact,
+verification, publication) and `candidate_cli.py` (`plan`, `verify`,
+`publish` subcommands).
 
-## Audit-only GitHub Actions orchestration
+| Stage | Permissions | What it does |
+|---|---|---|
+| `plan` | `contents: read` | Runs the offline unit tests, discovers the upstream release, validates the upstream image, writes the candidate files to a directory **outside** the repository, and exposes the candidate identity as job outputs. It never commits or pushes. |
+| `validate` (matrix) | `contents: read` | Checks out `github.sha`, downloads the candidate artifact, verifies it, writes the two files, and runs `scripts/ci/validate.sh --arch amd64|arm64 --require-version-bump`. No `--self-test` or `--regression`. |
+| `publish` | `contents: write` (the only job) | Re-verifies everything, regenerates the files itself, re-reads the target branch, commits and pushes without force. |
+| `report` | none | Always runs; prints one verdict (see [Outcomes](#outcomes)). |
 
-WU-3 adds a read-only audit path. It does not build, publish, modify or
-install anything.
+Python `3.14.2` is used in every job. All third-party actions are pinned to
+full commit SHAs.
 
-The audit execution order is:
+## Release selection
 
-```text
-exact event Git SHA
-      |
-      v
-Gate 0: checkout / repository integrity
-  - HEAD must match the expected full Git SHA
-  - the Git worktree must be clean
-  - repository state must validate
-      |
-      v
-Gate 1: stable upstream discovery and planning
-  - discover stable GitHub releases
-  - preserve latest stable and normal candidate separately
-  - construct the effective audit-only plan
-      |
-      v
-Gate 2: exact upstream OCI identity
-  - inspect only the OCI version selected by the effective plan
-  - validate linux/amd64 and linux/arm64 runtime manifests
-  - when inspecting the current upstream, require its OCI-index digest to
-    match the repository pin exactly
-      |
-      v
-AUDIT_ONLY result
-```
+Discovery reads the upstream GitHub releases (`wealthfolio/wealthfolio`) and
+keeps only **stable** releases whose tag is exactly `vX.Y.Z`. Drafts,
+pre-releases and non-canonical tags are ignored; a duplicate version fails
+the run.
 
-Policy outcomes are valid audit conclusions rather than workflow failures.
-Examples include `PREBUILT_BOOTSTRAP`, `NOOP`, `CANDIDATE_AUTO`,
-`CANDIDATE_REVIEW_REQUIRED` and `POLICY_BLOCK_MAJOR`.
+Policy: **the highest stable version that is newer than the pinned one is the
+candidate**, whether it is a patch, minor or major step . There is no approval input and no major-version block. If
+nothing is newer the plan is `NOOP`. A `NOOP` still checks that the repository
+pin matches upstream's real digest for the current version.
 
-Technical or integrity failures remain fail closed. Examples include a stale
-or malformed Git SHA, a dirty checkout, invalid repository state, malformed
-GitHub/GHCR responses, no stable releases, invalid OCI metadata or a current
-OCI digest that does not match the repository pin.
+Only the plan state `CANDIDATE_AUTO` can proceed. Any other state is a plan
+failure (see [Troubleshooting](#troubleshooting)).
 
-The CLI executes the audit once and derives both reports from the same
-validated result:
+## Upstream image verification
 
-- compact schema-1 JSON on standard output;
-- Markdown written to the requested summary path.
+For the selected version the plan fetches the GHCR manifest anonymously
+(pull-only token, fixed hosts, no redirects) and requires:
 
-The GitHub Actions workflow is
-`.github/workflows/wealthfolio-updater-audit.yml`.
+- the raw OCI index bytes to hash to the digest being pinned;
+- runtime manifests for exactly `linux/amd64` and `linux/arm64`, each once.
+  Annotated `attestation-manifest` descriptors (`unknown/unknown`, as BuildKit
+  emits them) are tolerated and must reference a valid digest; any other
+  platform or unannotated descriptor fails closed;
+- the resolved version to equal the candidate version.
 
-It currently:
+The pinned digest goes into `tracker/Dockerfile` as `ARG WEALTHFOLIO_DIGEST`.
+The build uses version and digest together, so a moving tag cannot change what
+is built.
 
-- grants only `contents: read`;
-- checks out the exact `${{ github.sha }}`;
-- uses `fetch-depth: 1`;
-- disables persisted checkout credentials;
-- pins `actions/checkout` and `actions/setup-python` to full commit SHAs;
-- uses Python `3.14.2`;
-- runs the complete offline unit-test suite before the live audit;
-- writes the human-readable result to the GitHub Step Summary.
+## Repository contract
 
-The branch-specific `push` trigger for `feat/wealthfolio-updater` is a
-temporary bootstrap mechanism for the first remote workflow validation.
-`workflow_dispatch` is also declared, but manual dispatch becomes useful
-once the workflow exists on the default branch. The branch-specific
-bootstrap trigger must be removed or reevaluated when WU-3 is integrated.
+`validate_repository_state` runs before any edit and requires, among other
+things: one `WEALTHFOLIO_VERSION` and one `WEALTHFOLIO_DIGEST` ARG
+(`sha256:` plus 64 lowercase hex digits), one upstream `FROM` using both, the
+wrapper version's upstream part equal to the Dockerfile's, the architecture
+list exactly `amd64` and `aarch64`, and no `image:` key.
 
-WU-3 does not provide:
+Distribution is `LOCAL_BUILD`: no image is published. The updater edits only:
 
-- Docker builds;
-- image publication;
-- repository mutation;
-- approval input;
-- scheduled execution;
-- access to Home Assistant OS, Tailscale, the home network or real financial
-  data.
+- `tracker/Dockerfile`: the two ARG values;
+- `tracker/config.yml`: the `version:` line.
 
-The workflow and all WU-3 code have been validated locally and remotely.
-The first real GitHub Actions validation completed successfully on commit
-`6debc6b3f58c3c4064b3e265bae5496596d04dfe` in run `34682251707`.
+**Wrapper versions** are `<upstream>-<revision>` with a positive integer
+revision. An upstream change resets the revision to `1`. A candidate must be
+strictly newer than the current wrapper version; this is also enforced by
+`validate.sh --require-version-bump` when tracked wrapper files change.
+Wrapper-only changes (new revision, same upstream) are made by hand and are
+not produced by this updater.
 
-## Repository states
+Edits are **byte exact**: each anchor must match exactly once, the line-ending
+convention is preserved, and unrelated bytes are untouched. The tracker files
+are LF (`.gitattributes`: `tracker/** text eol=lf`), and the harness rejects CR
+characters.
 
-The updater recognizes two valid distribution modes.
+## Candidate identity and artifact
 
-### LOCAL_BUILD
+The identity (canonical JSON, strict schema 1) contains: `target_ref`,
+`base_sha`, `upstream_version`, `upstream_digest`, `wrapper_version`,
+`previous_wrapper_version`, `run_id`, and the SHA-256 of both files. Its own
+SHA-256 is `identity_sha256`.
 
-The current repository does not declare an App `image:` and no updater
-state file exists.
-
-Conceptually:
+The plan publishes the identity as **job outputs** (a channel separate from the
+artifact) and uploads the artifact `wealthfolio-candidate-<run_id>` with
+retention of one day:
 
 ```text
+candidate.json
 tracker/Dockerfile
-  upstream version + immutable upstream digest
-
 tracker/config.yml
-  wrapper version
-  no image
-
-.github/wealthfolio-updater-state.json
-  absent
 ```
 
-This state requires the prebuilt-image bootstrap before any upstream
-upgrade may be published.
-
-### PREBUILT
-
-The App declares the expected GHCR image and the updater state exists.
-
-Conceptually:
-
-```text
-tracker/config.yml
-  image = ghcr.io/ortega3159/wealthfolio-ha
-
-.github/wealthfolio-updater-state.json
-  schema
-  image
-  wrapper version
-  published wrapper-image digest
-```
-
-The config and state must agree exactly.
-
-Hybrid states such as an image without updater state, or updater state
-without an image, are invalid and fail closed.
-
-## Prebuilt bootstrap
-
-The current migration path is intentionally separated from any upstream
-Wealthfolio upgrade.
-
-Current state:
-
-```text
-upstream 3.6.3
-wrapper  3.6.3-4
-LOCAL_BUILD
-```
-
-Bootstrap target:
-
-```text
-upstream 3.6.3
-wrapper  3.6.3-5
-PREBUILT
-```
-
-Even if a newer upstream version such as 3.8.0 is available, the
-prebuilt bootstrap takes precedence.
-
-This avoids combining:
-
-1. a change in App distribution mechanism; and
-2. an upstream application/database migration
-
-in the same update.
-
-## Release policy
-
-For a repository already using PREBUILT distribution:
-
-### Patch release
-
-Example:
-
-```text
-3.8.2 -> 3.8.3
-```
-
-Policy:
-
-```text
-AUTO
-```
-
-This means the candidate may proceed automatically into the validation
-gates. It does not mean the Home Assistant instance is updated
-automatically.
-
-### Minor release
-
-Example:
-
-```text
-3.8.2 -> 3.9.0
-```
-
-Policy:
-
-```text
-REVIEW_REQUIRED
-```
-
-Publication requires an explicit approval matching the exact candidate
-version.
-
-For example:
-
-```text
-candidate        = 3.9.0
-approved_version = 3.9.0
-```
-
-An approval for another version fails closed.
-
-### Major release
-
-Example:
-
-```text
-3.8.2 -> 4.0.0
-```
-
-Policy:
-
-```text
-BLOCK_MAJOR
-```
-
-An approval input does not bypass this policy.
-
-## Candidate priority
-
-The updater prefers the safest forward update class.
-
-For example, if the current version is `3.8.2` and the available stable
-versions include:
-
-```text
-3.8.3
-3.9.0
-4.0.0
-```
-
-the selected candidate is:
-
-```text
-3.8.3
-```
-
-The updater does not use approval input to skip that preferred patch and
-jump directly to a later minor release.
-
-## Wrapper versioning
-
-Wrapper versions use:
-
-```text
-UPSTREAM-REVISION
-```
-
-For example:
-
-```text
-3.6.3-4
-3.6.3-5
-3.8.0-1
-```
-
-The revision is a positive integer.
-
-When the upstream version changes, the wrapper revision starts again at
-`1`.
-
-The prebuilt bootstrap is different because the upstream version remains
-the same, so the existing wrapper revision is incremented.
-
-## Repository integrity
-
-Repository-state validation requires, among other things:
-
-- exactly one Wealthfolio upstream version ARG;
-- exactly one Wealthfolio upstream digest ARG;
-- a lowercase `sha256:` digest with 64 hexadecimal characters;
-- exactly one upstream `FROM` using both pinned ARG values;
-- wrapper upstream version matching the Dockerfile upstream version;
-- architecture contract exactly `amd64` + `aarch64`;
-- prebuilt image exactly
-  `ghcr.io/ortega3159/wealthfolio-ha`;
-- updater state schema exactly supported;
-- no unknown schema-1 fields;
-- no duplicate JSON object keys;
-- exact agreement between config image/version and updater state.
-
-The schema check intentionally distinguishes JSON booleans from integer
-schema values.
-
-## Byte-exact edits
-
-`tracker/Dockerfile` and `tracker/config.yml` currently use CRLF line
-endings.
-
-Repository edits must not normalize the entire file.
-
-The byte-editing primitives therefore:
-
-- operate on bytes;
-- require the search/anchor to occur exactly once;
-- reject zero or multiple matches;
-- preserve the detected line-ending convention;
-- reject mixed line endings;
-- preserve unrelated bytes.
-
-This protects against accidental whole-file rewriting when the updater
-later prepares publication changes.
-
-## Plan versus validation versus publication
-
-The pipeline is deliberately separated into three stages:
-
-```text
-PLAN
-  Which candidate, if any, should be tested?
-        |
-        v
-VALIDATION GATES
-  Does that exact candidate pass compatibility and migration checks?
-        |
-        v
-DECIDE / PUBLISH
-  Is publication allowed for that exact tested candidate?
-```
-
-A PLAN candidate is not equivalent to a publishable or validated
-candidate.
-
-The runtime and publication gates are implemented in later work units.
-
-## Stale-base protection
-
-Planning and compatibility testing are tied to a full Git object ID.
-
-Before publication, the future publisher must fetch the current target
-branch and compare its full SHA against the SHA used during planning and
-testing.
-
-If they differ, publication aborts with a stale-base condition.
-
-The updater never resolves that race by automatically rebasing, merging,
-or force-pushing.
-
-## Testing
-
-The updater implementation currently uses only the Python standard
-library.
-
-Run:
+The loader accepts only exactly this tree: regular files, no executable bit,
+no symlinks, no extra or hidden entries or directories, metadata of at most
+8 KiB, each file at most 64 KiB, strict JSON (no duplicate or unknown keys,
+canonical form). Hashes next to the artifact prove nothing on their own, so
+the expected values always come from the trusted plan outputs.
+
+## Verification and publication
+
+`validate` and `publish` check out **`github.sha`** (never a plan-provided
+value) and verify, in order:
+
+1. The artifact matches the strict format and its own hashes.
+2. Every identity field equals the trusted plan output (via
+   `CANDIDATE_EXPECT_*` environment variables).
+3. **Binding to the invocation:** the planned base SHA, target ref and run id
+   equal `github.sha`, `github.ref_name` and `github.run_id`. A candidate for
+   one allowlisted ref can never be applied by an invocation of another, and
+   a rehearsal run can never publish to `main`.
+4. `HEAD` equals the planned base and the worktree is clean.
+5. **Byte-exact regeneration:** the two files are regenerated from the base
+   tree with the same trusted edit function and must equal the artifact bytes.
+
+`publish` additionally requires, from the real `needs` context (not a green
+conclusion): plan result `success`, plan state `candidate`, and validate result
+`success` exactly. A failed, cancelled or skipped validation never publishes.
+It then re-reads the remote tip with `git ls-remote`; if it differs from the
+base the outcome is `stale`. Otherwise it writes the two files, stages exactly
+those paths, commits (`⬆️ chore(wealthfolio): update upstream release`, with
+upstream version, digest, wrapper version, validated run and candidate hash in
+the body), verifies the commit (parent is the base, only the two files), and
+pushes **without force** to `refs/heads/<ref>`. The publish job does not run
+upstream images, discover releases, resolve digests or execute anything from
+the artifact; its module imports no network code.
+
+Source-level identity is guaranteed: the committed bytes are the validated
+bytes. The image Home Assistant builds on a device may still differ because
+OS packages are installed at build time.
+
+### Stale base and the remaining race
+
+A moved target before planning (`plan`) or before the push (`publish`) is
+`stale`, never an update. A push that loses a race is rejected as
+non-fast-forward and reported `stale` if the branch moved, or as a failure if
+it did not. Nothing is retried, rebased, merged or forced.
+
+Known limit, outside the contract and deliberately without locks: an
+administrator who **deletes** the target branch or **rewrites its history**
+in the instant between the final tip check and the push can make a non-force
+push recreate the branch at base plus candidate. Before that instant both
+cases are detected and reported as stale.
+
+## Triggers, targets and rehearsal
+
+- Triggers: `schedule` (`37 */6 * * *`) and `workflow_dispatch`. There is no
+  `push`, `pull_request` or `pull_request_target` trigger. Scheduled runs
+  execute from the default branch, so they target `main`.
+- Allowed target refs, enforced twice (job `if` and code): `main` and
+  `rehearsal/validated-updates`. A scheduled run may only target `main`. Any
+  other ref skips every job.
+- **Rehearsal:** a manual dispatch on `rehearsal/validated-updates` runs the
+  whole pipeline and may publish only to that branch. To rehearse
+  meaningfully the branch must start from a commit whose tracker files are a
+  real earlier published wrapper (real older version and digest), because
+  `main` normally already has the latest release. Never use invented values.
+- Concurrency group `wealthfolio-updater-<ref>` with
+  `cancel-in-progress: false`: runs on one ref queue and an in-flight
+  publication is never cancelled. Staleness, not cancellation, is how
+  overlapping runs are resolved.
+- The workflow default is `contents: read`; only `publish` has write access and
+  the only credential-persisting checkout.
+
+## Authentication, transport and retries
+
+`WEALTHFOLIO_UPDATER_GITHUB_TOKEN` (set from `github.token`, **plan step
+only**) authenticates the GitHub releases request to raise the rate limit. It
+is treated as an **opaque** credential: no prefix, length or structure is
+assumed, only that it is safe in an HTTP header (visible ASCII, at most 8192
+characters). It is sent only to `https://api.github.com`, redirects are
+refused, it is never sent to GHCR, never logged and never written to an
+artifact.
+
+Repository variable `WEALTHFOLIO_UPDATER_AUTH` selects the mode: `token`
+(default) or `none` (anonymous). A rejected token fails with kind `auth` and
+is **never** silently downgraded to anonymous access. Whether `github.token`
+may read the upstream organization's public releases is not covered by GitHub's
+documentation; the owner's rehearsal ran in the default `token` mode and
+discovery succeeded. If that ever stops working, set the variable to `none`.
+
+Failures are classified once (`transport.py`) and retried at most three times
+per request with 2 s and 5 s back-off, sharing one 60 s waiting budget per run:
+
+| Kind | Meaning | Exit |
+|---|---|---|
+| `transient` | network, timeout, HTTP 408/500/502/503/504 (retried) | 30 |
+| `missing` | HTTP 404/410 | 31 |
+| `auth` | HTTP 401 | 32 |
+| `rate_limited` | 429, or 403 with rate-limit evidence | 33 |
+| `invalid_response` | redirect, unexpected status, size or content | 34 |
+| `forbidden_ambiguous` | 403 without rate-limit evidence | 35 |
+| other | audit, OCI, repository or internal errors | 1 |
+
+`candidate_cli` adds `50` (invalid or mismatched candidate, or an unmet
+publication condition) and `52` (publication failed). These numbers belong to
+the updater; the harness uses its own classes. An unhandled exception is
+never an exit 0. A rate limit that cannot be waited out within the budget is
+**deferred**: the plan ends `deferred` (green) and the next scheduled run
+retries; nothing is stored. Diagnostics list status, destination host and
+path, `Retry-After`, rate-limit headers, request id and attempt; never
+headers with credentials, query strings or bodies.
+
+## Outcomes
+
+Plan outcomes: `noop`, `candidate`, `deferred`, `stale`, or a failed job.
+Publish outcomes: `published` or `stale`. The report job prints exactly one
+verdict:
+
+| Verdict | Meaning |
+|---|---|
+| `PUBLISHED ... (commit ...)` | The only outcome meaning an update reached the target. |
+| `NO UPDATE` | Latest eligible release already pinned; nothing validated. |
+| `DEFERRED, NOT validated, NOT published` | Discovery postponed (rate limit); no candidate was evaluated. Recovers on the next scheduled run. |
+| `STALE, NOT published` | The target moved before planning or publication. |
+| `VALIDATION FAILED, NOT published` | Validation failed, was cancelled or was skipped. |
+| `FAILED, NOT published` | Planning or publication failed, or the plan state was unknown. |
+
+**Nothing is published** when: discovery fails or is inconclusive; the plan is
+anything but `candidate`; any matrix leg fails, is cancelled or skipped; the
+artifact or any identity, binding or regeneration check fails; the ref or event
+is not allowlisted; the checkout is dirty or not on the planned base; the
+target moved; or the push fails.
+
+## Manual development workflow versus automatic updates
+
+| | Automatic updater | `wrapper-validation.yml` |
+|---|---|---|
+| Purpose | Publish validated upstream updates | Validate hand-made wrapper changes |
+| Trigger | schedule, dispatch | push to branches other than `main`, `exp/**` and `rehearsal/**`, and pull requests to `main`, both only when `tracker/`, `scripts/ci/`, `repository.yml`, `.gitattributes` or the workflow change |
+| Writes | Yes, `publish` only | Never (`contents: read`) |
+| Checks | static, smoke, migrate, apparmor | those plus `mcpcfg`, `keydur`, harness self-test |
+| Authorizes publication | Yes (by passing) | **No**: a pass here authorizes nothing |
+
+## Troubleshooting
+
+- **Run is green but nothing changed:** read the report verdict. `NO UPDATE`,
+  `DEFERRED` and `STALE` are green by design.
+- **Plan failed, exit 30/33/34/35:** transient or rate-limit trouble; the next
+  schedule retries. Check the `UPDATER_RESULT kind=... exit=... deferred=...`
+  line on stderr.
+- **Exit 32 (`auth`):** the token was rejected. Set repository variable
+  `WEALTHFOLIO_UPDATER_AUTH` to `none` as a stop-gap, or fix the token source.
+- **Exit 31 (`missing`):** an upstream release or manifest is gone. Do not
+  edit the repository by hand to force it; investigate upstream.
+- **Plan fails on a non-automatic state or version mismatch:** the audited
+  upstream and the OCI target disagree, or repository state is invalid.
+  Fix the repository state; the updater will not guess.
+- **Exit 50:** a candidate or condition check failed (identity, binding,
+  artifact or regeneration mismatch). Treat as a possible integrity problem and
+  read the first error line.
+- **Validation failed:** open the failing matrix leg; the harness summary lists
+  per-check classes (see the harness README). The candidate is not published.
+- **Exit 52 or `stale` repeatedly:** something else is writing to the target
+  branch. Re-run after it settles.
+- **Run skipped entirely:** the dispatch ref is not on the allowlist.
+
+## Local use
+
+All commands run from the repository root. The unit tests need only the
+Python standard library and no network, Docker or credentials:
 
 ```bash
-python3 -m unittest discover \
-  -s scripts/wealthfolio_updater/tests \
-  -v
+python3 -m unittest discover -s scripts/wealthfolio_updater/tests -p 'test_*.py'
 ```
 
-The current WU-3 baseline contains 200 offline unit tests.
-
-For structural changes, also verify module compilation and importability:
+A read-only audit of the current repository against upstream (needs network,
+an exact commit SHA and a clean worktree; writes only the Markdown report):
 
 ```bash
-python3 -m py_compile \
-  scripts/wealthfolio_updater/models.py \
-  scripts/wealthfolio_updater/repository.py \
-  scripts/wealthfolio_updater/policy.py \
-  scripts/wealthfolio_updater/git_guard.py \
-  scripts/wealthfolio_updater/discovery.py \
-  scripts/wealthfolio_updater/github_http.py \
-  scripts/wealthfolio_updater/oci.py \
-  scripts/wealthfolio_updater/ghcr_http.py \
-  scripts/wealthfolio_updater/audit.py \
-  scripts/wealthfolio_updater/audit_execution.py \
-  scripts/wealthfolio_updater/audit_report.py \
-  scripts/wealthfolio_updater/audit_cli.py \
-  scripts/wealthfolio_updater/updater.py
+python3 -m scripts.wealthfolio_updater.audit_cli \
+  --repository-root . \
+  --expected-git-sha "$(git rev-parse HEAD)" \
+  --markdown-output /tmp/wealthfolio-audit.md
 ```
 
-and:
+The rehearsal and publication paths are exercised offline with temporary Git
+repositories and a local bare remote (`tests/test_candidate_pipeline.py`);
+nothing there writes to a real remote.
 
-```bash
-python3 - <<'CHECK'
-import scripts.wealthfolio_updater.models
-import scripts.wealthfolio_updater.repository
-import scripts.wealthfolio_updater.policy
-import scripts.wealthfolio_updater.git_guard
-import scripts.wealthfolio_updater.discovery
-import scripts.wealthfolio_updater.github_http
-import scripts.wealthfolio_updater.oci
-import scripts.wealthfolio_updater.ghcr_http
-import scripts.wealthfolio_updater.audit
-import scripts.wealthfolio_updater.audit_execution
-import scripts.wealthfolio_updater.audit_report
-import scripts.wealthfolio_updater.audit_cli
-import scripts.wealthfolio_updater.updater
+## Package layout
 
-print("all module imports = PASS")
-CHECK
+```text
+models.py          semantic and wrapper versions, enums
+repository.py      repository-state validation, byte-exact edits
+policy.py          release selection and plan states
+git_guard.py       full-SHA validation, stale-base detection
+discovery.py       strict GitHub release parsing and pagination
+github_http.py     guarded read-only GitHub transport (opaque token)
+ghcr_http.py       guarded anonymous GHCR challenge, token, manifest
+oci.py             digest verification, platform and attestation checks
+transport.py       failure classification and bounded retry
+audit*.py          read-only audit composition, execution, report, CLI
+candidate.py       identity, artifact, verification, publication
+candidate_cli.py   plan | verify | publish
+tests/             offline unit and workflow-contract tests
 ```
 
-The unit-test suite requires no Internet, Docker, GitHub or GHCR access.
+Network code is separate from parsing and policy, uses fixed destinations and
+fails closed instead of following destinations supplied by responses.
 
-Separate live smoke checks have verified the read-only network path
-against the real upstream services, including:
+## Design notes and leftovers
 
-- stable GitHub release discovery;
-- the current repository upstream `3.6.3`;
-- the review-required upstream candidate `3.8.0`;
-- exact GHCR OCI-index digest matching;
-- exact `linux/amd64` and `linux/arm64` manifest discovery.
-
-Live smoke checks are evidence for the transport contract; they are not
-a substitute for the offline unit-test suite.
-
-WU-3 GitHub Actions orchestration has completed its first remote
-validation successfully. The run executed the full 200-test offline suite
-and the read-only live audit against the exact reviewed commit.
-
-## Current development sequence
-
-The policy core, read-only upstream discovery and audit-only GitHub Actions
-orchestration are complete.
-
-The remaining intended sequence is:
-
-1. functional runtime harness;
-2. AppArmor harness;
-3. exact tested-artifact preservation;
-4. integration of updater infrastructure;
-5. GHCR namespace/public-access bootstrap;
-6. prebuilt `3.6.3-5` bootstrap;
-7. real pre-upgrade checkpoint;
-8. reviewed Wealthfolio 3.8.0 update;
-9. scheduled production updater.
-
-Each stage must be independently verified before the next changes the
-live App update path.
+- Why three stages: discovery needs network, validation needs containers and
+  publication needs write access. Giving each only what it needs keeps write
+  access away from code that runs upstream images and from the artifact.
+- Why regenerate instead of trusting the artifact: the publisher derives the
+  bytes itself from the base tree, so a corrupted or substituted artifact can
+  fail a check but cannot change what is committed.
+- Why no locks or state: staleness checks are enough for the intended
+  concurrency, and the next scheduled run starts from the new base.
+- **Components outside the production path.** The code and tests still
+  contain the `PREBUILT` distribution mode and `PREBUILT_BOOTSTRAP` plan state,
+  the `REVIEW_REQUIRED` and `BLOCK_MAJOR` policy states with their approval
+  input, a reference to a `.github/wealthfolio-updater-state.json` state path
+  in the audit code, and the standalone `update_cli.py`. No workflow calls
+  them and no tracked file uses them; the production path is always
+  `LOCAL_BUILD` with the latest-stable policy, and `update_local_build_files`
+  rejects any other mode. They are not part of the architecture described
+  above.
