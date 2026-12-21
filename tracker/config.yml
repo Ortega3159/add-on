@@ -1,5 +1,5 @@
 name: "Wealthfolio (Unofficial)"
-version: "3.14.0-1"
+version: "3.14.0-2"
 slug: "wealthfolio"
 description: >-
   Unofficial Home Assistant App wrapper for running the official
@@ -30,14 +30,15 @@ environment:
   WF_LISTEN_ADDR: "0.0.0.0:8088"
   WF_DB_PATH: "/data/wealthfolio/wealthfolio.db"
   WF_AUTH_REQUIRED: "true"
-  WF_MCP_ENABLED: "false"
 
 options:
   auth_password_hash: null
   cors_allow_origins: null
   auth_token_ttl_minutes: 480
+  mcp_enabled: false
 
 schema:
   auth_password_hash: password
   cors_allow_origins: "str(1,)"
   auth_token_ttl_minutes: "int(1,)"
+  mcp_enabled: bool

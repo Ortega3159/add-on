@@ -1,0 +1,7 @@
+configuration:
+  mcp_enabled:
+    name: Enable MCP
+    description: >-
+      Enable the MCP endpoint for AI clients. Access tokens are managed
+      inside Wealthfolio. A restart is required. Prefer encrypted transport
+      when sending access tokens.
