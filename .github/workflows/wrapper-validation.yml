@@ -1,0 +1,141 @@
+name: Wrapper validation (development)
+
+# Validates manual wrapper development on native amd64 and arm64 runners.
+# Read-only: it never publishes, pushes, tags, releases or touches the updater.
+# A pass here authorises nothing; release eligibility is decided elsewhere.
+#
+# Triggers: a push to any branch except main/exp/rehearsal, and a pull request
+# to main. A branch that has an open pull request therefore gets two runs per
+# push (one for the branch head, one for the merge result); both are valid and
+# independent, and the cost of the occasional duplicate is accepted.
+on:
+  push:
+    branches-ignore:
+      - main
+      - 'exp/**'
+      - 'rehearsal/**'
+    paths:
+      - 'tracker/**'
+      - 'scripts/ci/**'
+      - 'repository.yml'
+      - '.gitattributes'
+      - '.github/workflows/wrapper-validation.yml'
+  pull_request:
+    branches:
+      - main
+    paths:
+      - 'tracker/**'
+      - 'scripts/ci/**'
+      - 'repository.yml'
+      - '.gitattributes'
+      - '.github/workflows/wrapper-validation.yml'
+
+permissions:
+  contents: read
+
+# A newer push to the same ref supersedes a run that is still going.
+concurrency:
+  group: wrapper-validation-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  # Resolve the migration origin ONCE so that both architectures compare against
+  # the same immutable commit even if main moves while the run is in progress.
+  origin:
+    name: resolve migration origin
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      sha: ${{ steps.resolve.outputs.sha }}
+    steps:
+      - name: Checkout main (branch pushes only)
+        if: github.event_name != 'pull_request'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Resolve origin SHA
+        id: resolve
+        env:
+          EVENT: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if [ "$EVENT" = pull_request ]; then
+            sha=$PR_BASE_SHA
+            how="base revision of the pull request"
+          else
+            sha=$(git rev-parse HEAD)
+            how="tip of main when this run started"
+          fi
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::invalid origin SHA '$sha'"; exit 1; }
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "migration origin: $sha ($how)"
+
+  validate:
+    name: validate (${{ matrix.os }})
+    needs: origin
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-24.04
+          - ubuntu-24.04-arm
+
+    steps:
+      - name: Checkout candidate (full history, no persisted credentials)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Runner baseline (informational)
+        run: |
+          uname -srm
+          nproc
+          free -g | sed -n 2p
+          docker version --format 'docker {{.Server.Version}} {{.Server.Os}}/{{.Server.Arch}}'
+          echo "apparmor enabled: $(cat /sys/module/apparmor/parameters/enabled 2>&1)"
+          apparmor_parser --version | head -1
+
+      - name: Identify candidate and export migration origin
+        id: ids
+        env:
+          ORIGIN_SHA: ${{ needs.origin.outputs.sha }}
+          EVENT: ${{ github.event_name }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          candidate_sha=$(git rev-parse HEAD)
+          git cat-file -e "$ORIGIN_SHA^{commit}" 2>/dev/null || git fetch --no-tags origin "$ORIGIN_SHA"
+          if [ "$EVENT" = pull_request ]; then
+            # The merge commit under test must have been built on exactly this base.
+            parent=$(git rev-parse HEAD^1)
+            [ "$parent" = "$ORIGIN_SHA" ] || { echo "::error::merge commit parent $parent is not the base $ORIGIN_SHA"; exit 1; }
+          fi
+          mkdir -p "$RUNNER_TEMP/origin"
+          git archive "$ORIGIN_SHA" tracker | tar -x -C "$RUNNER_TEMP/origin"
+          echo "candidate_sha=$candidate_sha" >> "$GITHUB_OUTPUT"
+          echo "candidate: $candidate_sha ${PR_HEAD_SHA:+(pull request head $PR_HEAD_SHA)}"
+          echo "origin:    $ORIGIN_SHA"
+          echo "merge-base of candidate and origin: $(git merge-base "$candidate_sha" "$ORIGIN_SHA" || echo none)"
+
+      - name: Validate candidate and run harness self-test
+        env:
+          CANDIDATE_SHA: ${{ steps.ids.outputs.candidate_sha }}
+          ORIGIN_SHA: ${{ needs.origin.outputs.sha }}
+        run: |
+          bash scripts/ci/validate.sh \
+            --candidate tracker \
+            --origin "$RUNNER_TEMP/origin/tracker" \
+            --candidate-id "$GITHUB_REF_NAME" --candidate-sha "$CANDIDATE_SHA" \
+            --origin-id main --origin-sha "$ORIGIN_SHA" \
+            --arch native \
+            --self-test \
+            --result-file "$RUNNER_TEMP/validation-result.json"
