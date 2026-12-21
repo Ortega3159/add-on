@@ -1,22 +1,217 @@
 name: Wealthfolio updater
 
+# plan (read-only)  ->  validate (native amd64 + arm64, read-only)  ->  publish (only job with write access)
+#
+# * Production: the schedule runs on the default branch and can only target main.
+# * Manual dispatch is limited to main and the single rehearsal branch below;
+#   any other ref is skipped by the job conditions and rejected again in code.
+# * No container image is published. Home Assistant builds the image locally from
+#   the two files this workflow commits.
+# * No workflow expression is ever interpolated into a shell script: values reach
+#   scripts only through `env`.
+
 on:
   schedule:
     - cron: '37 */6 * * *'
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
+
+# One run per ref at a time; a waiting run is never cancelled mid-publication.
+# Staleness is decided by the publish job, which re-reads the target ref.
+concurrency:
+  group: wealthfolio-updater-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
-  update:
-    name: Check and prepare Wealthfolio update
-    if: github.ref_type == 'branch'
+  plan:
+    name: Plan (read-only discovery)
+    if: >-
+      github.ref_type == 'branch' &&
+      (github.ref == 'refs/heads/main' ||
+      github.ref == 'refs/heads/rehearsal/validated-updates')
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      state: ${{ steps.plan.outputs.state }}
+      reason: ${{ steps.plan.outputs.reason }}
+      target_ref: ${{ steps.plan.outputs.target_ref }}
+      base_sha: ${{ steps.plan.outputs.base_sha }}
+      upstream_version: ${{ steps.plan.outputs.upstream_version }}
+      upstream_digest: ${{ steps.plan.outputs.upstream_digest }}
+      wrapper_version: ${{ steps.plan.outputs.wrapper_version }}
+      previous_wrapper_version: ${{ steps.plan.outputs.previous_wrapper_version }}
+      dockerfile_sha256: ${{ steps.plan.outputs.dockerfile_sha256 }}
+      config_sha256: ${{ steps.plan.outputs.config_sha256 }}
+      identity_sha256: ${{ steps.plan.outputs.identity_sha256 }}
+      run_id: ${{ steps.plan.outputs.run_id }}
+      artifact_id: ${{ steps.upload.outputs.artifact-id }}
 
     steps:
-      - name: Checkout updater base
+      - name: Checkout planned base (no persisted credentials)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+        with:
+          python-version: '3.14.2'
+          check-latest: false
+
+      - name: Run offline updater tests
+        run: python -m unittest discover -s scripts/wealthfolio_updater/tests -p 'test_*.py'
+
+      - name: Discover upstream release and prepare candidate
+        id: plan
+        env:
+          # Read-only token, used only for the GitHub API request (never GHCR).
+          # Set the repository variable WEALTHFOLIO_UPDATER_AUTH to `none` to fall
+          # back to unauthenticated discovery; a rejected token is never
+          # silently downgraded.
+          WEALTHFOLIO_UPDATER_GITHUB_TOKEN: ${{ github.token }}
+          AUTH_MODE: ${{ vars.WEALTHFOLIO_UPDATER_AUTH || 'token' }}
+          BASE_SHA: ${{ github.sha }}
+          TARGET_REF: ${{ github.ref_name }}
+          EVENT_NAME: ${{ github.event_name }}
+          RUN_ID: ${{ github.run_id }}
+          REMOTE_URL: ${{ github.server_url }}/${{ github.repository }}.git
+        run: |
+          python -m scripts.wealthfolio_updater.candidate_cli plan \
+            --repository-root . \
+            --expected-git-sha "$BASE_SHA" \
+            --target-ref "$TARGET_REF" \
+            --event-name "$EVENT_NAME" \
+            --run-id "$RUN_ID" \
+            --output-dir "$RUNNER_TEMP/candidate" \
+            --auth-mode "$AUTH_MODE" \
+            --remote "$REMOTE_URL" \
+            --github-output "$GITHUB_OUTPUT" \
+            --summary-file "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload candidate (data only, one day)
+        id: upload
+        if: steps.plan.outputs.state == 'candidate'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: wealthfolio-candidate-${{ github.run_id }}
+          path: ${{ runner.temp }}/candidate/
+          retention-days: 1
+          if-no-files-found: error
+          include-hidden-files: false
+
+  validate:
+    name: Validate (${{ matrix.arch }})
+    needs: plan
+    if: needs.plan.outputs.state == 'candidate'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: amd64
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+
+    steps:
+      - name: Checkout this invocation's commit (no persisted credentials)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+        with:
+          python-version: '3.14.2'
+          check-latest: false
+
+      - name: Export the published origin (the planned base)
+        run: |
+          mkdir -p "$RUNNER_TEMP/origin"
+          git archive HEAD tracker | tar -x -C "$RUNNER_TEMP/origin"
+
+      - name: Download this run's candidate
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: ${{ needs.plan.outputs.artifact_id }}
+          path: ${{ runner.temp }}/candidate-download
+
+      - name: Verify the candidate and build the candidate tree
+        env:
+          CANDIDATE_EXPECT_TARGET_REF: ${{ needs.plan.outputs.target_ref }}
+          CANDIDATE_EXPECT_BASE_SHA: ${{ needs.plan.outputs.base_sha }}
+          CANDIDATE_EXPECT_UPSTREAM_VERSION: ${{ needs.plan.outputs.upstream_version }}
+          CANDIDATE_EXPECT_UPSTREAM_DIGEST: ${{ needs.plan.outputs.upstream_digest }}
+          CANDIDATE_EXPECT_WRAPPER_VERSION: ${{ needs.plan.outputs.wrapper_version }}
+          CANDIDATE_EXPECT_DOCKERFILE_SHA256: ${{ needs.plan.outputs.dockerfile_sha256 }}
+          CANDIDATE_EXPECT_CONFIG_SHA256: ${{ needs.plan.outputs.config_sha256 }}
+          CANDIDATE_EXPECT_IDENTITY_SHA256: ${{ needs.plan.outputs.identity_sha256 }}
+          CANDIDATE_EXPECT_RUN_ID: ${{ needs.plan.outputs.run_id }}
+          # The invocation itself: the plan outputs must equal these.
+          CONTEXT_SHA: ${{ github.sha }}
+          CONTEXT_REF: ${{ github.ref_name }}
+          CONTEXT_RUN_ID: ${{ github.run_id }}
+        run: |
+          python -m scripts.wealthfolio_updater.candidate_cli verify \
+            --repository-root . \
+            --artifact-dir "$RUNNER_TEMP/candidate-download" \
+            --context-sha "$CONTEXT_SHA" \
+            --context-ref "$CONTEXT_REF" \
+            --context-run-id "$CONTEXT_RUN_ID" \
+            --apply
+
+      - name: Runner baseline (informational)
+        run: |
+          uname -srm
+          docker version --format 'docker {{.Server.Version}} {{.Server.Os}}/{{.Server.Arch}}'
+          echo "apparmor enabled: $(cat /sys/module/apparmor/parameters/enabled 2>&1)"
+
+      - name: Validate candidate against the published origin
+        env:
+          ARCH: ${{ matrix.arch }}
+          BASE_SHA: ${{ github.sha }}
+          UPSTREAM_VERSION: ${{ needs.plan.outputs.upstream_version }}
+          WRAPPER_VERSION: ${{ needs.plan.outputs.wrapper_version }}
+        run: |
+          bash scripts/ci/validate.sh \
+            --candidate tracker \
+            --origin "$RUNNER_TEMP/origin/tracker" \
+            --candidate-id "candidate-$WRAPPER_VERSION" \
+            --candidate-sha "$BASE_SHA" \
+            --origin-id published-base \
+            --origin-sha "$BASE_SHA" \
+            --arch "$ARCH" \
+            --require-version-bump \
+            --result-file "$RUNNER_TEMP/validation-result.json"
+
+  publish:
+    name: Publish (the only job that can write)
+    needs: [plan, validate]
+    if: >-
+      needs.plan.result == 'success' &&
+      needs.plan.outputs.state == 'candidate' &&
+      needs.validate.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    outputs:
+      outcome: ${{ steps.publish.outputs.outcome }}
+      commit: ${{ steps.publish.outputs.commit }}
+
+    steps:
+      - name: Checkout this invocation's commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           ref: ${{ github.sha }}
@@ -29,63 +224,89 @@ jobs:
           python-version: '3.14.2'
           check-latest: false
 
-      - name: Run offline updater tests
-        run: python -m unittest discover -s scripts/wealthfolio_updater/tests -p 'test_*.py'
+      - name: Download this run's candidate
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: ${{ needs.plan.outputs.artifact_id }}
+          path: ${{ runner.temp }}/candidate-download
 
-      - name: Apply audited upstream update
-        run: |
-          python -m scripts.wealthfolio_updater.update_cli \
-            --repository-root . \
-            --expected-git-sha '${{ github.sha }}'
-
-      - name: Validate repository changes
-        id: changes
-        shell: bash
-        run: |
-          mapfile -t changed_files < <(git diff --name-only)
-
-          if [ "${#changed_files[@]}" -eq 0 ]; then
-            echo "changed=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-
-          if [ "${#changed_files[@]}" -ne 2 ]; then
-            printf 'Unexpected number of changed files:\n' >&2
-            printf '  %s\n' "${changed_files[@]}" >&2
-            exit 1
-          fi
-
-          if [[ " ${changed_files[*]} " != *" tracker/Dockerfile "* ]]; then
-            printf 'tracker/Dockerfile was not changed\n' >&2
-            exit 1
-          fi
-
-          if [[ " ${changed_files[*]} " != *" tracker/config.yml "* ]]; then
-            printf 'tracker/config.yml was not changed\n' >&2
-            exit 1
-          fi
-
-          echo "changed=true" >> "$GITHUB_OUTPUT"
-
-      - name: Commit and push prepared update
-        if: steps.changes.outputs.changed == 'true'
-        shell: bash
+      - name: Re-verify, regenerate, compare and publish without force
+        id: publish
         env:
-          TARGET_BRANCH: ${{ github.ref_name }}
+          NEEDS_JSON: ${{ toJSON(needs) }}
+          EVENT_NAME: ${{ github.event_name }}
+          CONTEXT_SHA: ${{ github.sha }}
+          CONTEXT_REF: ${{ github.ref_name }}
+          CONTEXT_RUN_ID: ${{ github.run_id }}
+          CANDIDATE_EXPECT_TARGET_REF: ${{ needs.plan.outputs.target_ref }}
+          CANDIDATE_EXPECT_BASE_SHA: ${{ needs.plan.outputs.base_sha }}
+          CANDIDATE_EXPECT_UPSTREAM_VERSION: ${{ needs.plan.outputs.upstream_version }}
+          CANDIDATE_EXPECT_UPSTREAM_DIGEST: ${{ needs.plan.outputs.upstream_digest }}
+          CANDIDATE_EXPECT_WRAPPER_VERSION: ${{ needs.plan.outputs.wrapper_version }}
+          CANDIDATE_EXPECT_DOCKERFILE_SHA256: ${{ needs.plan.outputs.dockerfile_sha256 }}
+          CANDIDATE_EXPECT_CONFIG_SHA256: ${{ needs.plan.outputs.config_sha256 }}
+          CANDIDATE_EXPECT_IDENTITY_SHA256: ${{ needs.plan.outputs.identity_sha256 }}
+          CANDIDATE_EXPECT_RUN_ID: ${{ needs.plan.outputs.run_id }}
         run: |
-          # The branch name is untrusted text: it reaches the shell only
-          # through the environment and is validated before use.
-          if ! git check-ref-format --branch "$TARGET_BRANCH" >/dev/null 2>&1 \
-            || [[ ! "$TARGET_BRANCH" =~ ^[A-Za-z0-9._/-]+$ ]]; then
-            echo "::error::unexpected branch name; not pushing"
-            exit 1
+          python -m scripts.wealthfolio_updater.candidate_cli publish \
+            --repository-root . \
+            --artifact-dir "$RUNNER_TEMP/candidate-download" \
+            --event-name "$EVENT_NAME" \
+            --context-sha "$CONTEXT_SHA" \
+            --context-ref "$CONTEXT_REF" \
+            --context-run-id "$CONTEXT_RUN_ID" \
+            --remote origin \
+            --github-output "$GITHUB_OUTPUT" \
+            --summary-file "$GITHUB_STEP_SUMMARY"
+
+  report:
+    name: Report outcome
+    needs: [plan, validate, publish]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+
+    steps:
+      - name: Summarize
+        env:
+          PLAN_RESULT: ${{ needs.plan.result }}
+          PLAN_STATE: ${{ needs.plan.outputs.state }}
+          PLAN_REASON: ${{ needs.plan.outputs.reason }}
+          VALIDATE_RESULT: ${{ needs.validate.result }}
+          PUBLISH_RESULT: ${{ needs.publish.result }}
+          PUBLISH_OUTCOME: ${{ needs.publish.outputs.outcome }}
+          PUBLISH_COMMIT: ${{ needs.publish.outputs.commit }}
+          UPSTREAM_VERSION: ${{ needs.plan.outputs.upstream_version }}
+          WRAPPER_VERSION: ${{ needs.plan.outputs.wrapper_version }}
+        run: |
+          if [ "$PUBLISH_RESULT" = success ] && [ "$PUBLISH_OUTCOME" = published ]; then
+            verdict="PUBLISHED $UPSTREAM_VERSION as wrapper $WRAPPER_VERSION (commit $PUBLISH_COMMIT)"
+          elif [ "$PUBLISH_RESULT" = success ]; then
+            verdict="STALE, NOT published: publication ended as '$PUBLISH_OUTCOME' (the target moved; the next scheduled run prepares a fresh candidate)"
+          elif [ "$PLAN_RESULT" != success ]; then
+            verdict="FAILED, NOT published: planning ended as '$PLAN_RESULT' (failed or inconclusive discovery never publishes)"
+          elif [ "$PLAN_STATE" = noop ]; then
+            verdict="NO UPDATE: the repository already has the latest eligible upstream release; nothing to validate or publish"
+          elif [ "$PLAN_STATE" = deferred ]; then
+            verdict="DEFERRED, NOT validated, NOT published: upstream discovery was postponed (rate-limit wait exceeds the retry budget); no candidate was evaluated; the next scheduled run retries"
+          elif [ "$PLAN_STATE" = stale ]; then
+            verdict="STALE, NOT published: the target moved before planning; the next scheduled run starts from the new base"
+          elif [ "$PLAN_STATE" != candidate ]; then
+            verdict="FAILED, NOT published: unknown plan state '$PLAN_STATE'"
+          elif [ "$VALIDATE_RESULT" != success ]; then
+            verdict="VALIDATION FAILED, NOT published: validation ended as '$VALIDATE_RESULT'"
+          else
+            verdict="FAILED, NOT published: publication ended as '$PUBLISH_RESULT'"
           fi
-
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-
-          git add -- tracker/Dockerfile tracker/config.yml
-
-          git commit -m "⬆️ chore(wealthfolio): update upstream release"
-
-          git push origin "HEAD:refs/heads/${TARGET_BRANCH}"
+          {
+            echo "### Wealthfolio updater"
+            echo
+            echo "| stage | result |"
+            echo "|---|---|"
+            echo "| plan | $PLAN_RESULT (state: ${PLAN_STATE:-n/a}${PLAN_REASON:+, reason: $PLAN_REASON}) |"
+            echo "| validate (amd64 + arm64) | $VALIDATE_RESULT |"
+            echo "| publish | $PUBLISH_RESULT ${PUBLISH_OUTCOME:+($PUBLISH_OUTCOME)} |"
+            echo
+            echo "**$verdict**"
+          } >> "$GITHUB_STEP_SUMMARY"

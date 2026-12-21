@@ -666,18 +666,9 @@ class ExitCodeTests(unittest.TestCase):
         self.assertNotIn("NOOP", out.getvalue())
 
 
-class WorkflowPreparationTests(unittest.TestCase):
-    TEXT = open(".github/workflows/wealthfolio-updater-audit.yml", encoding="utf-8").read()
-
-    def test_no_token_is_wired_into_the_write_enabled_job_yet(self):
-        # Read-only token wiring needs the IMPL-4 job split.
-        for forbidden in (GITHUB_TOKEN_ENV, "github.token", "secrets.", "GITHUB_TOKEN"):
-            self.assertNotIn(forbidden, self.TEXT)
-
-    def test_untrusted_ref_name_is_passed_through_env_and_validated(self):
-        self.assertEqual(self.TEXT.count("${{ github.ref_name }}"), 1)
-        self.assertIn("TARGET_BRANCH: ${{ github.ref_name }}", self.TEXT)
-        self.assertIn("git check-ref-format --branch", self.TEXT)
+# The IMPL-3 workflow-preparation assertions (token not yet wired, TARGET_BRANCH
+# step) described the single-job workflow. Their properties are now enforced,
+# more strictly, by test_audit_workflow.py for the three-stage workflow.
 
 
 if __name__ == "__main__":
