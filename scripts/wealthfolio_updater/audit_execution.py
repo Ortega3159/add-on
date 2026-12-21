@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+import os
 import stat
 import subprocess
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 
 from .audit import AuditResult, run_audit
@@ -15,13 +16,17 @@ from .ghcr_http import (
     fetch_ghcr_manifest,
 )
 from .git_guard import assert_fresh_base
-from .github_http import fetch_github_release_page
+from .github_http import (
+    fetch_github_release_page,
+    read_github_token,
+)
 from .models import SemVer
 from .oci import (
     OciIndexInspection,
     inspect_oci_index,
 )
 from .repository import validate_repository_state
+from .transport import RetryPolicy
 
 
 _DOCKERFILE_PATH = Path("tracker/Dockerfile")
@@ -232,6 +237,51 @@ def _read_regular_file(
         ) from exc
 
 
+def _resolve_transports(
+    fetch_release_page,
+    fetch_manifest,
+    *,
+    environ: Mapping[str, str] | None,
+    retry: RetryPolicy | None,
+):
+    """Fill in the production transports for anything not injected.
+
+    Both share ONE RetryPolicy, hence one waiting budget for the whole run.
+    The optional token is handed to the GitHub fetcher only; the GHCR
+    fetcher has no credential parameter at all.
+    """
+    if fetch_release_page is not None and fetch_manifest is not None:
+        return fetch_release_page, fetch_manifest
+
+    policy = retry if retry is not None else RetryPolicy()
+
+    if fetch_release_page is None:
+        token = read_github_token(
+            os.environ if environ is None else environ
+        )
+        policy.log(
+            "github release discovery: authenticated="
+            + ("yes" if token is not None else "no")
+        )
+
+        def fetch_release_page(page: int):
+            return fetch_github_release_page(
+                page,
+                token=token,
+                retry=policy,
+            )
+
+    if fetch_manifest is None:
+
+        def fetch_manifest(version: SemVer):
+            return fetch_ghcr_manifest(
+                version,
+                retry=policy,
+            )
+
+    return fetch_release_page, fetch_manifest
+
+
 def execute_repository_audit(
     *,
     repository_root: Path,
@@ -247,11 +297,13 @@ def execute_repository_audit(
     fetch_release_page: Callable[
         [int],
         GitHubReleasePageResponse,
-    ] = fetch_github_release_page,
+    ] | None = None,
     fetch_manifest: Callable[
         [SemVer],
         GhcrManifestResponse,
-    ] = fetch_ghcr_manifest,
+    ] | None = None,
+    environ: Mapping[str, str] | None = None,
+    retry: RetryPolicy | None = None,
 ) -> AuditResult:
     current_git_sha = head_reader(
         repository_root
@@ -289,6 +341,13 @@ def execute_repository_audit(
         dockerfile_bytes=dockerfile_bytes,
         config_bytes=config_bytes,
         state_bytes=state_bytes,
+    )
+
+    fetch_release_page, fetch_manifest = _resolve_transports(
+        fetch_release_page,
+        fetch_manifest,
+        environ=environ,
+        retry=retry,
     )
 
     releases = discover_github_releases(

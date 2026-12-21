@@ -21,6 +21,7 @@ from .audit_report import (
 from .ghcr_http import GhcrTransportError
 from .git_guard import StaleBaseError
 from .github_http import GitHubTransportError
+from .transport import failure_exit_code, result_line
 
 
 _OPERATIONAL_AUDIT_ERRORS = (
@@ -98,7 +99,10 @@ def run_cli(
             stderr=stderr,
             message=str(exc),
         )
-        return 1
+        line = result_line(exc)
+        if line is not None:
+            stderr.write(line + "\n")
+        return failure_exit_code(exc)
 
     markdown = render_audit_markdown(result)
     json_report = render_audit_json(result)

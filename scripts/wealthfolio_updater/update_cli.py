@@ -17,6 +17,7 @@ from .audit_execution import (
 from .ghcr_http import GhcrTransportError
 from .git_guard import StaleBaseError
 from .github_http import GitHubTransportError
+from .transport import failure_exit_code, result_line
 from .policy import PlanState
 from .repository import update_local_build_files
 
@@ -152,7 +153,10 @@ def run_cli(
             stderr=stderr,
             message=str(exc),
         )
-        return 1
+        line = result_line(exc)
+        if line is not None:
+            stderr.write(line + "\n")
+        return failure_exit_code(exc)
 
     stdout.write(
         f"UPDATED {target_wrapper}\n"

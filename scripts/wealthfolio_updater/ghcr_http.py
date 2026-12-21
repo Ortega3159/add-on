@@ -121,6 +121,7 @@ def parse_www_authenticate(
     )
 
 
+import http.client
 import json
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
@@ -131,6 +132,14 @@ from urllib.request import (
 )
 
 from .models import SemVer
+from .transport import (
+    FailureKind,
+    RetryPolicy,
+    TransportError,
+    call_with_retry,
+    http_failure,
+    network_failure,
+)
 
 
 GHCR_TIMEOUT_SECONDS = 10
@@ -151,7 +160,7 @@ _BEARER_TOKEN_RE = re.compile(
 )
 
 
-class GhcrTransportError(RuntimeError):
+class GhcrTransportError(TransportError):
     """GHCR anonymous pull transport failed."""
 
 
@@ -281,7 +290,15 @@ def fetch_ghcr_manifest(
     version: SemVer,
     *,
     opener=None,
+    retry: RetryPolicy | None = None,
 ) -> GhcrManifestResponse:
+    """Anonymous pull-only manifest fetch.
+
+    No credential of ours is ever sent to GHCR: the only Authorization
+    header is the short-lived anonymous pull token GHCR itself issued.
+    With ``retry`` the whole three-request flow is retried as a unit
+    (bounded by the shared RetryPolicy); without it there is one attempt.
+    """
     if not isinstance(version, SemVer):
         raise TypeError(
             "version must be a SemVer"
@@ -290,6 +307,27 @@ def fetch_ghcr_manifest(
     if opener is None:
         opener = _default_opener()
 
+    def attempt() -> GhcrManifestResponse:
+        try:
+            return _fetch_ghcr_manifest_once(version, opener)
+        except GhcrTransportError as exc:
+            if exc.kind is None:
+                # Anything not classified as an HTTP/network condition is a
+                # content or protocol violation: never retried.
+                exc.kind = FailureKind.INVALID_RESPONSE
+            raise
+
+    return call_with_retry(
+        attempt,
+        policy=retry,
+        label=f"ghcr {version}",
+    )
+
+
+def _fetch_ghcr_manifest_once(
+    version: SemVer,
+    opener,
+) -> GhcrManifestResponse:
     manifest_url = _manifest_url(version)
 
     anonymous_request = Request(
@@ -313,9 +351,12 @@ def fetch_ghcr_manifest(
     except HTTPError as exc:
         try:
             if exc.code != 401:
-                raise GhcrTransportError(
+                raise http_failure(
+                    GhcrTransportError,
                     "expected authentication challenge, "
-                    f"got HTTP {exc.code}"
+                    f"got HTTP {exc.code}",
+                    exc,
+                    url=manifest_url,
                 ) from exc
 
             authenticate = (
@@ -343,9 +384,16 @@ def fetch_ghcr_manifest(
     except GhcrTransportError:
         raise
 
-    except (URLError, TimeoutError, OSError) as exc:
-        raise GhcrTransportError(
-            "initial GHCR manifest request failed"
+    except (
+        URLError,
+        TimeoutError,
+        OSError,
+        http.client.HTTPException,
+    ) as exc:
+        raise network_failure(
+            GhcrTransportError,
+            "initial GHCR manifest request failed",
+            url=manifest_url,
         ) from exc
 
     token_url = (
@@ -409,15 +457,25 @@ def fetch_ghcr_manifest(
 
     except HTTPError as exc:
         try:
-            raise GhcrTransportError(
-                f"token request failed: HTTP {exc.code}"
+            raise http_failure(
+                GhcrTransportError,
+                f"token request failed: HTTP {exc.code}",
+                exc,
+                url=token_url,
             ) from exc
         finally:
             exc.close()
 
-    except (URLError, TimeoutError, OSError) as exc:
-        raise GhcrTransportError(
-            "token request failed"
+    except (
+        URLError,
+        TimeoutError,
+        OSError,
+        http.client.HTTPException,
+    ) as exc:
+        raise network_failure(
+            GhcrTransportError,
+            "token request failed",
+            url=token_url,
         ) from exc
 
     token = _parse_token_response(token_body)
@@ -480,13 +538,23 @@ def fetch_ghcr_manifest(
 
     except HTTPError as exc:
         try:
-            raise GhcrTransportError(
-                f"manifest request failed: HTTP {exc.code}"
+            raise http_failure(
+                GhcrTransportError,
+                f"manifest request failed: HTTP {exc.code}",
+                exc,
+                url=manifest_url,
             ) from exc
         finally:
             exc.close()
 
-    except (URLError, TimeoutError, OSError) as exc:
-        raise GhcrTransportError(
-            "manifest request failed"
+    except (
+        URLError,
+        TimeoutError,
+        OSError,
+        http.client.HTTPException,
+    ) as exc:
+        raise network_failure(
+            GhcrTransportError,
+            "manifest request failed",
+            url=manifest_url,
         ) from exc

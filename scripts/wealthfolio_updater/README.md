@@ -50,6 +50,38 @@ The read-only network path has also been smoke-tested against the real
 upstream GitHub and GHCR endpoints. Those live checks are separate from
 the offline unit-test suite.
 
+## Transport reliability (IMPL-3)
+
+GitHub release discovery and GHCR manifest fetching share one failure
+classification and one bounded retry policy (`transport.py`).
+
+| Kind | Meaning | Retried | Exit |
+|---|---|---|---|
+| `transient` | network/timeout, HTTP 408/500/502/503/504 | yes, 2 s then 5 s | 30 |
+| `missing` | HTTP 404/410 | no | 31 |
+| `auth` | HTTP 401 (no unauthenticated fallback) | no | 32 |
+| `rate_limited` | 429, or 403 with `Retry-After`, `x-ratelimit-remaining: 0` or a rate-limit message | only if the announced wait fits the budget | 33 |
+| `invalid_response` | redirect, unexpected status/size/content, other 4xx | no | 34 |
+| `forbidden_ambiguous` | 403 without any rate-limit evidence | no | 35 |
+| (unclassified) | audit, OCI, repository or internal errors | no | 1 |
+
+* At most **3 attempts per operation**. Waiting is limited by **one 60 s
+  budget per updater run**, shared by every request, so a 100-page listing
+  cannot accumulate more than 60 s of sleeping.
+* `Retry-After` wins over `x-ratelimit-reset`. A wait that does not fit the
+  remaining budget, or a rate limit that announces none, is **deferred**:
+  the run fails at once and the next scheduled run is the retry. Nothing is
+  persisted between runs.
+* A failed run never produces a plan or an update. On failure the CLIs print
+  the classified message plus `UPDATER_RESULT kind=<kind> exit=<code>
+  deferred=<yes|no>` on stderr.
+* Diagnostics list status, destination (host and path only), `Retry-After`,
+  `x-ratelimit-*`, the request id, attempt number and outcome. Request
+  headers, tokens, query strings and response bodies are never logged.
+* Optional `WEALTHFOLIO_UPDATER_GITHUB_TOKEN` authenticates the GitHub API
+  request only (host-checked, redirects are refused). GHCR has no credential
+  parameter. The production workflow does not set it yet.
+
 Not implemented yet:
 
 - Docker image builds;
